@@ -1,0 +1,113 @@
+import React from 'react';
+import { Trash2, X } from 'lucide-react';
+import { CellValue, ColumnSchema, ImageAttachment, SheetRow, TagOption } from '../types/sheet';
+import { ImageCell } from './cells/ImageCell';
+import { StatusCell } from './cells/StatusCell';
+import { TextCell } from './cells/TextCell';
+
+interface RowDrawerProps {
+  row: SheetRow;
+  columns: ColumnSchema[];
+  onClose: () => void;
+  onUpdateCell: (rowId: string, columnId: string, value: CellValue) => void;
+  onAddTagOption: (columnId: string, option: TagOption) => void;
+  onOpenLightbox: (rowId: string, columnId: string, columnName: string, index: number) => void;
+  onDeleteRow: (rowId: string) => void;
+}
+
+export const RowDrawer: React.FC<RowDrawerProps> = ({
+  row,
+  columns,
+  onClose,
+  onUpdateCell,
+  onAddTagOption,
+  onOpenLightbox,
+  onDeleteRow,
+}) => {
+  return (
+    <div
+      className="fixed inset-0 z-40 flex justify-end bg-slate-900/35 backdrop-blur-[1px]"
+      onClick={onClose}
+    >
+      <div
+        className="flex h-full w-full max-w-lg flex-col border-l border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4 dark:border-slate-800">
+          <div>
+            <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">Row Details</h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Created {new Date(row.createdAt).toLocaleString()}
+            </p>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                onDeleteRow(row.id);
+                onClose();
+              }}
+              className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-950"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Delete Row
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
+          {columns.map((col) => {
+            const val = row.cells[col.id] ?? null;
+            return (
+              <div
+                key={col.id}
+                className="rounded-xl border border-slate-200 bg-slate-50/50 p-3 dark:border-slate-800 dark:bg-slate-800/50"
+              >
+                <div className="mb-1.5 flex items-center justify-between">
+                  <label className="text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-300">
+                    {col.name}
+                  </label>
+                  <span className="text-[10px] font-medium uppercase text-slate-400">
+                    {col.type.replace('_', ' ')}
+                  </span>
+                </div>
+
+                {col.type === 'image' ? (
+                  <ImageCell
+                    compact={false}
+                    images={Array.isArray(val) ? (val as ImageAttachment[]) : []}
+                    onChange={(next) => onUpdateCell(row.id, col.id, next)}
+                    onOpenLightbox={(idx) => onOpenLightbox(row.id, col.id, col.name, idx)}
+                  />
+                ) : col.type === 'status' || col.type === 'multi_select' ? (
+                  <StatusCell
+                    mode={col.type}
+                    options={col.options ?? []}
+                    value={val as string | string[] | null}
+                    onChange={(next) => onUpdateCell(row.id, col.id, next)}
+                    onAddOption={(opt) => onAddTagOption(col.id, opt)}
+                  />
+                ) : (
+                  <div className="rounded-lg border border-slate-200 bg-white p-1 dark:border-slate-700 dark:bg-slate-900">
+                    <TextCell
+                      column={col}
+                      row={row}
+                      onChange={(next) => onUpdateCell(row.id, col.id, next)}
+                    />
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+};
