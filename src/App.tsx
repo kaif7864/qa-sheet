@@ -158,9 +158,21 @@ export const App: React.FC = () => {
   }, [isDark]);
 
   const handleUpdateSettings = useCallback((next: AppSettings) => {
+    const turningAutoSaveOn = !settingsRef.current.autoSaveCloud && next.autoSaveCloud;
     setSettings(next);
     saveSettings(next);
-  }, []);
+    if (turningAutoSaveOn) {
+      const target = sheets.find((s) => s.id === activeSheetIdRef.current);
+      if (target) {
+        void pushSheetToServer(target)
+          .then((synced) => {
+            void saveSheetLocal(synced);
+            setSheets((prev) => prev.map((s) => (s.id === synced.id ? synced : s)));
+          })
+          .catch(() => {});
+      }
+    }
+  }, [sheets]);
 
   const handleToggleQuickTheme = useCallback(() => {
     const nextTheme = isDark ? 'light' : 'dark';
@@ -171,6 +183,20 @@ export const App: React.FC = () => {
   const metaDebounceTimer = useRef<number | null>(null);
   const resizeDebounceTimer = useRef<number | null>(null);
   const wsControllerRef = useRef<ReturnType<typeof createSyncSocket> | null>(null);
+  const pendingSheetCreatesRef = useRef<Map<string, Promise<void>>>(new Map());
+  const pendingRowAddsRef = useRef<Map<string, Promise<void>>>(new Map());
+
+  const markSheetSynced = useCallback((sheetId: string) => {
+    const now = Date.now();
+    setSheets((prev) =>
+      prev.map((s) => {
+        if (s.id !== sheetId) return s;
+        const next = { ...s, syncedAt: now };
+        void saveSheetLocal(next);
+        return next;
+      })
+    );
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -215,7 +241,6 @@ export const App: React.FC = () => {
       setSheets((prev) => {
         const existing = prev.find((s) => s.id === m.id);
         if (existing) {
-          if (existing.updatedAt > m.updatedAt) return prev;
           return prev.map((s) => {
             if (s.id !== m.id) return s;
             const next = {
@@ -307,7 +332,7 @@ export const App: React.FC = () => {
             const hasPendingTyping = Array.from(cellDebounceTimers.current.keys()).some((k) =>
               k.startsWith(`${event.sheetId}:${event.row.id}:`)
             );
-            if (hasPendingTyping || existing.updatedAt > event.row.updatedAt) {
+            if (hasPendingTyping) {
               return s;
             }
             nextRows = s.rows.map((r) =>
@@ -468,6 +493,59 @@ export const App: React.FC = () => {
     let cancelled = false;
     setLoading(true);
 
+    let initialLoadDone = false;
+    let lastAutoPullAt = 0;
+
+    const silentAutoPull = async () => {
+      if (cancelled || !initialLoadDone) return;
+      if (!settingsRef.current.autoSaveCloud) return;
+      if (
+        cellDebounceTimers.current.size > 0 ||
+        pendingSheetCreatesRef.current.size > 0 ||
+        pendingRowAddsRef.current.size > 0
+      ) {
+        return;
+      }
+      const now = Date.now();
+      if (now - lastAutoPullAt < 4000) return;
+      lastAutoPullAt = now;
+
+      try {
+        const [remoteSheets, remoteTemplates] = await Promise.all([
+          fetchRemoteSheets(),
+          fetchRemoteTemplates(),
+        ]);
+        if (cancelled) return;
+        const normalized = remoteSheets.map((s) => {
+          const seqRows = renumberRowsSequentially(s.rows);
+          return { ...s, rows: seqRows, nextAutoNumber: getNextAutoNumber(seqRows) };
+        });
+        for (const rs of normalized) {
+          await saveSheetLocal(rs);
+        }
+        setSheets(normalized);
+        if (remoteTemplates.length > 0) {
+          for (const rt of remoteTemplates) {
+            await saveCustomTemplate(rt);
+          }
+          setCustomTemplates(remoteTemplates);
+        }
+      } catch {
+        // Ignore transient network errors during background auto-pull
+      }
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void silentAutoPull();
+      }
+    };
+    const onOnline = () => {
+      void silentAutoPull();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('online', onOnline);
+
     const socket = createSyncSocket({
       getJoinPayload: () => ({
         clientId: CLIENT_ID,
@@ -479,6 +557,7 @@ export const App: React.FC = () => {
         setWsConnected(connected);
         if (connected) {
           setSyncStatus((prev) => ({ ...prev, online: true, checkedAt: Date.now() }));
+          void silentAutoPull();
         }
       },
     });
@@ -572,6 +651,8 @@ export const App: React.FC = () => {
           normalizedSheets.find((s) => s.id === savedActiveId)?.id ??
           normalizedSheets[0].id;
         setActiveSheetId(chosenId);
+        initialLoadDone = true;
+        lastAutoPullAt = Date.now();
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -579,6 +660,8 @@ export const App: React.FC = () => {
 
     return () => {
       cancelled = true;
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('online', onOnline);
       socket.close();
       wsControllerRef.current = null;
     };
@@ -626,14 +709,22 @@ export const App: React.FC = () => {
     await saveSheetLocal(created);
     setSheets((prev) => [created, ...prev]);
     setActiveSheetId(created.id);
-    if (syncOnlineRef.current) {
-      try {
-        const synced = await pushSheetToServer(created);
-        await saveSheetLocal(synced);
-        setSheets((prev) => prev.map((s) => (s.id === synced.id ? synced : s)));
-      } catch {
-        // Local copy already saved
-      }
+    if (settingsRef.current.autoSaveCloud) {
+      const p = (async () => {
+        try {
+          const synced = await pushSheetToServer(created);
+          await saveSheetLocal(synced);
+          setSheets((prev) => prev.map((s) => (s.id === synced.id ? synced : s)));
+        } catch (err) {
+          showToast(
+            err instanceof Error ? `Cloud sync pending: ${err.message}` : 'Cloud sync pending'
+          );
+        } finally {
+          pendingSheetCreatesRef.current.delete(created.id);
+        }
+      })();
+      pendingSheetCreatesRef.current.set(created.id, p);
+      await p;
     }
     showToast(`Created "${created.name}"`);
   };
@@ -660,10 +751,18 @@ export const App: React.FC = () => {
   const handleRenameSheet = (name: string) => {
     const targetId = activeSheetId;
     updateActiveSheet((s) => ({ ...s, name }));
-    if (syncOnlineRef.current && settingsRef.current.autoSaveCloud) {
+    if (settingsRef.current.autoSaveCloud) {
       if (metaDebounceTimer.current) window.clearTimeout(metaDebounceTimer.current);
       metaDebounceTimer.current = window.setTimeout(() => {
-        void remoteUpdateSheetMeta(targetId, name).catch(() => {});
+        void (async () => {
+          try {
+            await pendingSheetCreatesRef.current.get(targetId);
+            await remoteUpdateSheetMeta(targetId, name);
+            markSheetSynced(targetId);
+          } catch (err) {
+            showToast(err instanceof Error ? `Auto-save failed: ${err.message}` : 'Auto-save failed');
+          }
+        })();
       }, 350);
     }
   };
@@ -686,8 +785,16 @@ export const App: React.FC = () => {
       return { ...sheet, columns: [...sheet.columns, column] };
     });
 
-    if (syncOnlineRef.current && settingsRef.current.autoSaveCloud) {
-      void remoteUpsertColumn(targetSheetId, column, position).catch(() => {});
+    if (settingsRef.current.autoSaveCloud) {
+      void (async () => {
+        try {
+          await pendingSheetCreatesRef.current.get(targetSheetId);
+          await remoteUpsertColumn(targetSheetId, column, position);
+          markSheetSynced(targetSheetId);
+        } catch (err) {
+          showToast(err instanceof Error ? `Auto-save failed: ${err.message}` : 'Auto-save failed');
+        }
+      })();
     }
     setColumnModalState({ open: false, editing: null });
     showToast(isEdit ? `Updated "${column.name}"` : `Added "${column.name}" column`);
@@ -706,8 +813,17 @@ export const App: React.FC = () => {
       orderedIds = next.map((c) => c.id);
       return { ...sheet, columns: next };
     });
-    if (orderedIds && syncOnlineRef.current && settingsRef.current.autoSaveCloud) {
-      void remoteReorderColumns(targetSheetId, orderedIds).catch(() => {});
+    if (orderedIds && settingsRef.current.autoSaveCloud) {
+      const ids = orderedIds;
+      void (async () => {
+        try {
+          await pendingSheetCreatesRef.current.get(targetSheetId);
+          await remoteReorderColumns(targetSheetId, ids);
+          markSheetSynced(targetSheetId);
+        } catch (err) {
+          showToast(err instanceof Error ? `Auto-save failed: ${err.message}` : 'Auto-save failed');
+        }
+      })();
     }
   };
 
@@ -732,12 +848,18 @@ export const App: React.FC = () => {
       return { ...sheet, columns: next };
     });
 
-    if (clonedCol && syncOnlineRef.current && settingsRef.current.autoSaveCloud) {
-      void remoteUpsertColumn(targetSheetId, clonedCol)
-        .then(() => {
-          if (orderedIds) return remoteReorderColumns(targetSheetId, orderedIds);
-        })
-        .catch(() => {});
+    if (clonedCol && settingsRef.current.autoSaveCloud) {
+      const colSnap = clonedCol;
+      void (async () => {
+        try {
+          await pendingSheetCreatesRef.current.get(targetSheetId);
+          await remoteUpsertColumn(targetSheetId, colSnap);
+          if (orderedIds) await remoteReorderColumns(targetSheetId, orderedIds);
+          markSheetSynced(targetSheetId);
+        } catch (err) {
+          showToast(err instanceof Error ? `Auto-save failed: ${err.message}` : 'Auto-save failed');
+        }
+      })();
     }
   };
 
@@ -750,8 +872,16 @@ export const App: React.FC = () => {
         columns: sheet.columns.filter((c) => c.id !== columnId),
       };
     });
-    if (syncOnlineRef.current && settingsRef.current.autoSaveCloud) {
-      void remoteDeleteColumn(targetSheetId, columnId).catch(() => {});
+    if (settingsRef.current.autoSaveCloud) {
+      void (async () => {
+        try {
+          await pendingSheetCreatesRef.current.get(targetSheetId);
+          await remoteDeleteColumn(targetSheetId, columnId);
+          markSheetSynced(targetSheetId);
+        } catch (err) {
+          showToast(err instanceof Error ? `Auto-save failed: ${err.message}` : 'Auto-save failed');
+        }
+      })();
     }
     showToast('Column removed');
   };
@@ -773,11 +903,19 @@ export const App: React.FC = () => {
       }),
     }));
 
-    if (updatedCol && syncOnlineRef.current && settingsRef.current.autoSaveCloud) {
+    if (updatedCol && settingsRef.current.autoSaveCloud) {
       const colSnapshot = updatedCol;
       if (resizeDebounceTimer.current) window.clearTimeout(resizeDebounceTimer.current);
       resizeDebounceTimer.current = window.setTimeout(() => {
-        void remoteUpsertColumn(targetSheetId, colSnapshot, colPos).catch(() => {});
+        void (async () => {
+          try {
+            await pendingSheetCreatesRef.current.get(targetSheetId);
+            await remoteUpsertColumn(targetSheetId, colSnapshot, colPos);
+            markSheetSynced(targetSheetId);
+          } catch {
+            // Non-critical width resize
+          }
+        })();
       }, 300);
     }
   };
@@ -811,16 +949,28 @@ export const App: React.FC = () => {
       };
     });
 
-    if (createdRow && syncOnlineRef.current && settingsRef.current.autoSaveCloud) {
+    if (createdRow && settingsRef.current.autoSaveCloud) {
       const snap = createdRow as SheetRow;
-      const serverRow = await remoteAddRow(targetSheetId, snap).catch(() => null);
-      if (serverRow && serverRow.autoNumber !== snap.autoNumber) {
-        updateActiveSheet((sheet) => ({
-          ...sheet,
-          rows: sheet.rows.map((r) => (r.id === serverRow.id ? serverRow : r)),
-          nextAutoNumber: Math.max(sheet.nextAutoNumber, serverRow.autoNumber + 1),
-        }));
-      }
+      const p = (async () => {
+        try {
+          await pendingSheetCreatesRef.current.get(targetSheetId);
+          const serverRow = await remoteAddRow(targetSheetId, snap);
+          if (serverRow && serverRow.autoNumber !== snap.autoNumber) {
+            updateActiveSheet((sheet) => ({
+              ...sheet,
+              rows: sheet.rows.map((r) => (r.id === serverRow.id ? serverRow : r)),
+              nextAutoNumber: Math.max(sheet.nextAutoNumber, serverRow.autoNumber + 1),
+            }));
+          }
+          markSheetSynced(targetSheetId);
+        } catch (err) {
+          showToast(err instanceof Error ? `Auto-save failed: ${err.message}` : 'Auto-save failed');
+        } finally {
+          pendingRowAddsRef.current.delete(snap.id);
+        }
+      })();
+      pendingRowAddsRef.current.set(snap.id, p);
+      await p;
     }
   };
 
@@ -853,9 +1003,21 @@ export const App: React.FC = () => {
       };
     });
 
-    if (copyRow && syncOnlineRef.current && settingsRef.current.autoSaveCloud) {
+    if (copyRow && settingsRef.current.autoSaveCloud) {
       const snap = copyRow as SheetRow;
-      await remoteAddRow(targetSheetId, snap, insertPos).catch(() => null);
+      const p = (async () => {
+        try {
+          await pendingSheetCreatesRef.current.get(targetSheetId);
+          await remoteAddRow(targetSheetId, snap, insertPos);
+          markSheetSynced(targetSheetId);
+        } catch (err) {
+          showToast(err instanceof Error ? `Auto-save failed: ${err.message}` : 'Auto-save failed');
+        } finally {
+          pendingRowAddsRef.current.delete(snap.id);
+        }
+      })();
+      pendingRowAddsRef.current.set(snap.id, p);
+      await p;
     }
   };
 
@@ -871,8 +1033,17 @@ export const App: React.FC = () => {
         nextAutoNumber: getNextAutoNumber(nextRows),
       };
     });
-    if (syncOnlineRef.current && settingsRef.current.autoSaveCloud) {
-      void remoteDeleteRow(targetSheetId, rowId).catch(() => {});
+    if (settingsRef.current.autoSaveCloud) {
+      void (async () => {
+        try {
+          await pendingSheetCreatesRef.current.get(targetSheetId);
+          await pendingRowAddsRef.current.get(rowId);
+          await remoteDeleteRow(targetSheetId, rowId);
+          markSheetSynced(targetSheetId);
+        } catch (err) {
+          showToast(err instanceof Error ? `Auto-save failed: ${err.message}` : 'Auto-save failed');
+        }
+      })();
     }
   };
 
@@ -894,7 +1065,14 @@ export const App: React.FC = () => {
       ),
     }));
 
-    if (!syncOnlineRef.current || !settingsRef.current.autoSaveCloud) return;
+    if (!settingsRef.current.autoSaveCloud) return;
+
+    const syncCell = async (cellVal: CellValue) => {
+      await pendingSheetCreatesRef.current.get(targetSheetId);
+      await pendingRowAddsRef.current.get(rowId);
+      await remoteUpdateCell(targetSheetId, rowId, columnId, cellVal);
+      markSheetSynced(targetSheetId);
+    };
 
     // For image cells: upload any un-uploaded images to Cloudinary qa-sheet-studio first, then broadcast URLs
     if (col?.type === 'image' && Array.isArray(value)) {
@@ -919,16 +1097,18 @@ export const App: React.FC = () => {
                   : r
               ),
             }));
-            return remoteUpdateCell(targetSheetId, rowId, columnId, cleanForCloud);
+            return syncCell(cleanForCloud);
           })
           .catch(() => {
-            showToast('Image saved locally; Cloudinary upload failed');
+            showToast('Image saved locally; Cloudinary/cloud sync failed');
           });
       } else {
         const cleanForCloud = attachments.map((img) =>
           img.remoteUrl ? { ...img, dataUrl: undefined } : img
         );
-        void remoteUpdateCell(targetSheetId, rowId, columnId, cleanForCloud).catch(() => {});
+        void syncCell(cleanForCloud).catch((err) => {
+          showToast(err instanceof Error ? `Auto-save failed: ${err.message}` : 'Auto-save failed');
+        });
       }
       return;
     }
@@ -943,11 +1123,15 @@ export const App: React.FC = () => {
       if (existing) window.clearTimeout(existing);
       const timer = window.setTimeout(() => {
         cellDebounceTimers.current.delete(key);
-        void remoteUpdateCell(targetSheetId, rowId, columnId, value).catch(() => {});
+        void syncCell(value).catch((err) => {
+          showToast(err instanceof Error ? `Auto-save failed: ${err.message}` : 'Auto-save failed');
+        });
       }, 300);
       cellDebounceTimers.current.set(key, timer);
     } else {
-      void remoteUpdateCell(targetSheetId, rowId, columnId, value).catch(() => {});
+      void syncCell(value).catch((err) => {
+        showToast(err instanceof Error ? `Auto-save failed: ${err.message}` : 'Auto-save failed');
+      });
     }
   };
 
@@ -968,8 +1152,17 @@ export const App: React.FC = () => {
       }),
     }));
 
-    if (updatedCol && syncOnlineRef.current && settingsRef.current.autoSaveCloud) {
-      void remoteUpsertColumn(targetSheetId, updatedCol, colPos).catch(() => {});
+    if (updatedCol && settingsRef.current.autoSaveCloud) {
+      const colSnap = updatedCol;
+      void (async () => {
+        try {
+          await pendingSheetCreatesRef.current.get(targetSheetId);
+          await remoteUpsertColumn(targetSheetId, colSnap, colPos);
+          markSheetSynced(targetSheetId);
+        } catch (err) {
+          showToast(err instanceof Error ? `Auto-save failed: ${err.message}` : 'Auto-save failed');
+        }
+      })();
     }
   };
 

@@ -321,7 +321,8 @@ export async function remoteUpdateSheetMeta(sheetId: string, name?: string, desc
   const patch: Record<string, unknown> = { updated_at: Date.now() };
   if (name !== undefined) patch.name = name;
   if (description !== undefined) patch.description = description;
-  await supabase.from('qa_sheets').update(patch).eq('id', sheetId);
+  const { error } = await supabase.from('qa_sheets').update(patch).eq('id', sheetId);
+  if (error) throw error;
 }
 
 export async function deleteRemoteSheet(sheetId: string): Promise<void> {
@@ -334,16 +335,17 @@ export async function remoteUpsertColumn(sheetId: string, column: ColumnSchema, 
   if (!supabase) return;
   let pos = position;
   if (typeof pos !== 'number') {
-    const { data } = await supabase
+    const { data, error: qErr } = await supabase
       .from('qa_columns')
       .select('position')
       .eq('sheet_id', sheetId)
       .order('position', { ascending: false })
       .limit(1);
+    if (qErr) throw qErr;
     pos = data && data.length > 0 ? Number(data[0].position) + 1 : 0;
   }
 
-  await supabase.from('qa_columns').upsert({
+  const { error: colErr } = await supabase.from('qa_columns').upsert({
     id: column.id,
     sheet_id: sheetId,
     name: column.name,
@@ -353,24 +355,45 @@ export async function remoteUpsertColumn(sheetId: string, column: ColumnSchema, 
     options: column.options ?? null,
     prefix: column.prefix ?? null,
   });
-  await supabase.from('qa_sheets').update({ updated_at: Date.now() }).eq('id', sheetId);
+  if (colErr) throw colErr;
+  const { error: sErr } = await supabase
+    .from('qa_sheets')
+    .update({ updated_at: Date.now() })
+    .eq('id', sheetId);
+  if (sErr) throw sErr;
 }
 
 export async function remoteReorderColumns(sheetId: string, orderedColumnIds: string[]) {
   if (!supabase) return;
   const client = supabase;
-  await Promise.all(
+  const results = await Promise.all(
     orderedColumnIds.map((colId, idx) =>
       client.from('qa_columns').update({ position: idx }).eq('id', colId).eq('sheet_id', sheetId)
     )
   );
-  await client.from('qa_sheets').update({ updated_at: Date.now() }).eq('id', sheetId);
+  for (const r of results) {
+    if (r.error) throw r.error;
+  }
+  const { error } = await client
+    .from('qa_sheets')
+    .update({ updated_at: Date.now() })
+    .eq('id', sheetId);
+  if (error) throw error;
 }
 
 export async function remoteDeleteColumn(sheetId: string, colId: string) {
   if (!supabase) return;
-  await supabase.from('qa_columns').delete().eq('id', colId).eq('sheet_id', sheetId);
-  await supabase.from('qa_sheets').update({ updated_at: Date.now() }).eq('id', sheetId);
+  const { error: dErr } = await supabase
+    .from('qa_columns')
+    .delete()
+    .eq('id', colId)
+    .eq('sheet_id', sheetId);
+  if (dErr) throw dErr;
+  const { error: sErr } = await supabase
+    .from('qa_sheets')
+    .update({ updated_at: Date.now() })
+    .eq('id', sheetId);
+  if (sErr) throw sErr;
 }
 
 export async function remoteAddRow(
@@ -386,7 +409,8 @@ export async function remoteAddRow(
     p_position: typeof insertAfterPosition === 'number' ? insertAfterPosition : null,
     p_created_at: row.createdAt || Date.now(),
   });
-  if (error || !Array.isArray(data) || data.length === 0) return null;
+  if (error) throw error;
+  if (!Array.isArray(data) || data.length === 0) return null;
   return mapRow(data[0] as DbRowRecord);
 }
 
@@ -397,13 +421,14 @@ export async function remoteUpdateCell(
   value: CellValue
 ) {
   if (!supabase) return;
-  await supabase.rpc('update_qa_cell', {
+  const { error } = await supabase.rpc('update_qa_cell', {
     p_sheet_id: sheetId,
     p_row_id: rowId,
     p_column_id: columnId,
     p_value: value ?? null,
     p_updated_at: Date.now(),
   });
+  if (error) throw error;
 }
 
 export async function remoteDeleteRow(sheetId: string, rowId: string) {
@@ -413,10 +438,7 @@ export async function remoteDeleteRow(sheetId: string, rowId: string) {
     p_row_id: rowId,
     p_updated_at: Date.now(),
   });
-  if (error) {
-    await supabase.from('qa_rows').delete().eq('id', rowId).eq('sheet_id', sheetId);
-    await supabase.from('qa_sheets').update({ updated_at: Date.now() }).eq('id', sheetId);
-  }
+  if (error) throw error;
 }
 
 export async function fetchRemoteTemplates(): Promise<SheetTemplate[]> {
