@@ -21,6 +21,8 @@ import {
 } from 'lucide-react';
 import { ColumnSchema, Sheet, TAG_COLOR_STYLES } from '../types/sheet';
 import { PresenceUser } from '../storage/syncClient';
+import { FilterRule, SortConfig } from '../utils/filterSort';
+import { FilterSortControls } from './FilterSortControls';
 
 interface SheetHeaderProps {
   sheet: Sheet;
@@ -30,6 +32,10 @@ interface SheetHeaderProps {
   activeStatusColId: string | null;
   statusFilterTagId: string | null;
   onChangeStatusFilter: (colId: string | null, tagId: string | null) => void;
+  filterRules: FilterRule[];
+  sort: SortConfig | null;
+  onChangeFilters: (rules: FilterRule[]) => void;
+  onChangeSort: (sort: SortConfig | null) => void;
   onRenameSheet: (name: string) => void;
   onAddColumn: () => void;
   onAddRow: () => void;
@@ -65,6 +71,10 @@ export const SheetHeader: React.FC<SheetHeaderProps> = ({
   activeStatusColId,
   statusFilterTagId,
   onChangeStatusFilter,
+  filterRules,
+  sort,
+  onChangeFilters,
+  onChangeSort,
   onRenameSheet,
   onAddColumn,
   onAddRow,
@@ -414,15 +424,25 @@ export const SheetHeader: React.FC<SheetHeaderProps> = ({
           )}
         </div>
 
-        <div className="relative w-full sm:w-64">
-          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => onSearchChange(e.target.value)}
-            placeholder="Search rows..."
-            className="w-full rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-3 text-xs text-slate-800 outline-none focus:border-indigo-500 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:placeholder-slate-400 dark:focus:bg-slate-800"
+        <div className="flex flex-wrap items-center gap-2">
+          <FilterSortControls
+            columns={sheet.columns}
+            filterRules={filterRules}
+            sort={sort}
+            onChangeFilters={onChangeFilters}
+            onChangeSort={onChangeSort}
           />
+
+          <div className="relative w-full sm:w-56">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => onSearchChange(e.target.value)}
+              placeholder="Search rows..."
+              className="w-full rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-3 text-xs text-slate-800 outline-none focus:border-indigo-500 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:placeholder-slate-400 dark:focus:bg-slate-800"
+            />
+          </div>
         </div>
       </div>
     </header>

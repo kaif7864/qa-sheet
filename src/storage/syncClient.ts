@@ -230,37 +230,49 @@ export async function uploadAttachmentToCloudinary(img: ImageAttachment): Promis
   };
 }
 
+async function prepareRowForCloud(
+  row: SheetRow,
+  imageCols?: Set<string>
+): Promise<{ localRow: SheetRow; cloudRow: SheetRow }> {
+  const localCells = { ...row.cells };
+  const cloudCells = { ...row.cells };
+
+  for (const [colId, val] of Object.entries(localCells)) {
+    const isImageCol = imageCols
+      ? imageCols.has(colId)
+      : Array.isArray(val) &&
+        val.some(
+          (item) =>
+            Boolean(item) &&
+            typeof item === 'object' &&
+            'id' in item &&
+            ('dataUrl' in item || 'remoteUrl' in item)
+        );
+    if (!isImageCol || !Array.isArray(val)) continue;
+    const uploaded = await Promise.all(
+      (val as ImageAttachment[]).map((img) => uploadAttachmentToCloudinary(img))
+    );
+    localCells[colId] = uploaded;
+    cloudCells[colId] = uploaded.map((img) =>
+      img.remoteUrl ? { ...img, dataUrl: undefined } : img
+    );
+  }
+
+  return {
+    localRow: { ...row, cells: localCells },
+    cloudRow: { ...row, cells: cloudCells },
+  };
+}
+
 export async function pushSheetToServer(sheet: Sheet): Promise<Sheet> {
   if (!supabase) return sheet;
   const imageCols = new Set(sheet.columns.filter((c) => c.type === 'image').map((c) => c.id));
 
-  const updatedRowsLocal = await Promise.all(
-    sheet.rows.map(async (row) => {
-      const nextCells = { ...row.cells };
-      for (const colId of imageCols) {
-        const val = nextCells[colId];
-        if (Array.isArray(val)) {
-          nextCells[colId] = await Promise.all(
-            (val as ImageAttachment[]).map((img) => uploadAttachmentToCloudinary(img))
-          );
-        }
-      }
-      return { ...row, cells: nextCells };
-    })
+  const prepared = await Promise.all(
+    sheet.rows.map((row) => prepareRowForCloud(row, imageCols))
   );
-
-  const remoteRows = updatedRowsLocal.map((row) => {
-    const nextCells = { ...row.cells };
-    for (const colId of imageCols) {
-      const val = nextCells[colId];
-      if (Array.isArray(val)) {
-        nextCells[colId] = (val as ImageAttachment[]).map((img) =>
-          img.remoteUrl ? { ...img, dataUrl: undefined } : img
-        );
-      }
-    }
-    return { ...row, cells: nextCells };
-  });
+  const updatedRowsLocal = prepared.map((p) => p.localRow);
+  const remoteRows = prepared.map((p) => p.cloudRow);
 
   const now = Date.now();
   const normalizedRows = renumberRowsSequentially(remoteRows);
@@ -275,11 +287,15 @@ export async function pushSheetToServer(sheet: Sheet): Promise<Sheet> {
   });
   if (sheetErr) throw sheetErr;
 
-  // Sync columns cleanly
-  const { error: delColsErr } = await supabase.from('qa_columns').delete().eq('sheet_id', sheet.id);
-  if (delColsErr) throw delColsErr;
+  // Sync columns non-destructively (upsert active columns, delete only removed ones)
+  const { data: existingCols, error: fetchColsErr } = await supabase
+    .from('qa_columns')
+    .select('id')
+    .eq('sheet_id', sheet.id);
+  if (fetchColsErr) throw fetchColsErr;
+
   if (sheet.columns.length > 0) {
-    const { error: insColsErr } = await supabase.from('qa_columns').insert(
+    const { error: upsertColsErr } = await supabase.from('qa_columns').upsert(
       sheet.columns.map((c, idx) => ({
         id: c.id,
         sheet_id: sheet.id,
@@ -289,16 +305,34 @@ export async function pushSheetToServer(sheet: Sheet): Promise<Sheet> {
         position: idx,
         options: c.options ?? null,
         prefix: c.prefix ?? null,
-      }))
+      })),
+      { onConflict: 'id' }
     );
-    if (insColsErr) throw insColsErr;
+    if (upsertColsErr) throw upsertColsErr;
   }
 
-  // Sync rows cleanly
-  const { error: delRowsErr } = await supabase.from('qa_rows').delete().eq('sheet_id', sheet.id);
-  if (delRowsErr) throw delRowsErr;
+  const targetColIds = new Set(sheet.columns.map((c) => c.id));
+  const removedColIds = (existingCols ?? [])
+    .map((c) => c.id as string)
+    .filter((id) => !targetColIds.has(id));
+  if (removedColIds.length > 0) {
+    const { error: delColsErr } = await supabase
+      .from('qa_columns')
+      .delete()
+      .eq('sheet_id', sheet.id)
+      .in('id', removedColIds);
+    if (delColsErr) throw delColsErr;
+  }
+
+  // Sync rows non-destructively so Realtime never emits spurious DELETEs for existing rows
+  const { data: existingRows, error: fetchRowsErr } = await supabase
+    .from('qa_rows')
+    .select('id')
+    .eq('sheet_id', sheet.id);
+  if (fetchRowsErr) throw fetchRowsErr;
+
   if (normalizedRows.length > 0) {
-    const { error: insRowsErr } = await supabase.from('qa_rows').insert(
+    const { error: upsertRowsErr } = await supabase.from('qa_rows').upsert(
       normalizedRows.map((r, idx) => ({
         id: r.id,
         sheet_id: sheet.id,
@@ -309,9 +343,23 @@ export async function pushSheetToServer(sheet: Sheet): Promise<Sheet> {
         updated_at: r.updatedAt,
         created_by: r.createdBy ?? null,
         updated_by: r.updatedBy ?? null,
-      }))
+      })),
+      { onConflict: 'id' }
     );
-    if (insRowsErr) throw insRowsErr;
+    if (upsertRowsErr) throw upsertRowsErr;
+  }
+
+  const targetRowIds = new Set(normalizedRows.map((r) => r.id));
+  const removedRowIds = (existingRows ?? [])
+    .map((r) => r.id as string)
+    .filter((id) => !targetRowIds.has(id));
+  if (removedRowIds.length > 0) {
+    const { error: delRowsErr } = await supabase
+      .from('qa_rows')
+      .delete()
+      .eq('sheet_id', sheet.id)
+      .in('id', removedRowIds);
+    if (delRowsErr) throw delRowsErr;
   }
 
   return {
@@ -409,17 +457,52 @@ export async function remoteAddRow(
   actor?: string
 ): Promise<SheetRow | null> {
   if (!supabase) return null;
+  const { cloudRow } = await prepareRowForCloud(row);
   const { data, error } = await supabase.rpc('add_qa_row', {
     p_sheet_id: sheetId,
-    p_row_id: row.id,
-    p_cells: row.cells ?? {},
+    p_row_id: cloudRow.id,
+    p_cells: cloudRow.cells ?? {},
     p_position: typeof insertAfterPosition === 'number' ? insertAfterPosition : null,
-    p_created_at: row.createdAt || Date.now(),
-    p_actor: actor ?? row.createdBy ?? null,
+    p_created_at: cloudRow.createdAt || Date.now(),
+    p_actor: actor ?? cloudRow.createdBy ?? null,
   });
   if (error) throw error;
   if (!Array.isArray(data) || data.length === 0) return null;
   return mapRow(data[0] as DbRowRecord);
+}
+
+export async function remoteUpsertRow(
+  sheetId: string,
+  row: SheetRow,
+  columns?: ColumnSchema[],
+  position?: number
+): Promise<SheetRow> {
+  if (!supabase) return row;
+  const imageCols = columns
+    ? new Set(columns.filter((c) => c.type === 'image').map((c) => c.id))
+    : undefined;
+  const { localRow, cloudRow } = await prepareRowForCloud(row, imageCols);
+
+  const { error } = await supabase.from('qa_rows').upsert(
+    {
+      id: cloudRow.id,
+      sheet_id: sheetId,
+      auto_number: cloudRow.autoNumber,
+      cells: cloudRow.cells ?? {},
+      position: typeof position === 'number' ? position : Math.max(0, cloudRow.autoNumber - 1),
+      created_at: cloudRow.createdAt,
+      updated_at: cloudRow.updatedAt || Date.now(),
+      created_by: cloudRow.createdBy ?? null,
+      updated_by: cloudRow.updatedBy ?? null,
+    },
+    { onConflict: 'id' }
+  );
+  if (error) throw error;
+  await supabase
+    .from('qa_sheets')
+    .update({ updated_at: cloudRow.updatedAt || Date.now() })
+    .eq('id', sheetId);
+  return localRow;
 }
 
 export async function remoteUpdateCell(

@@ -80,3 +80,34 @@ export async function getMetaValue<T>(key: string): Promise<T | undefined> {
 export async function setMetaValue<T>(key: string, value: T): Promise<void> {
   await runTx(META_STORE, 'readwrite', (s) => s.put({ key, value }));
 }
+
+export interface OfflineSyncQueue {
+  unsyncedSheetIds: string[];
+  unsyncedRowKeys: string[];
+  dirtyRowKeys: string[];
+  pendingDeleteRowKeys: string[];
+  dirtySheetMetaIds: string[];
+}
+
+const EMPTY_QUEUE: OfflineSyncQueue = {
+  unsyncedSheetIds: [],
+  unsyncedRowKeys: [],
+  dirtyRowKeys: [],
+  pendingDeleteRowKeys: [],
+  dirtySheetMetaIds: [],
+};
+
+export async function getOfflineSyncQueue(): Promise<OfflineSyncQueue> {
+  const stored = await getMetaValue<Partial<OfflineSyncQueue>>('offlineSyncQueue');
+  return {
+    unsyncedSheetIds: stored?.unsyncedSheetIds ?? EMPTY_QUEUE.unsyncedSheetIds,
+    unsyncedRowKeys: stored?.unsyncedRowKeys ?? EMPTY_QUEUE.unsyncedRowKeys,
+    dirtyRowKeys: stored?.dirtyRowKeys ?? EMPTY_QUEUE.dirtyRowKeys,
+    pendingDeleteRowKeys: stored?.pendingDeleteRowKeys ?? EMPTY_QUEUE.pendingDeleteRowKeys,
+    dirtySheetMetaIds: stored?.dirtySheetMetaIds ?? EMPTY_QUEUE.dirtySheetMetaIds,
+  };
+}
+
+export async function saveOfflineSyncQueue(queue: OfflineSyncQueue): Promise<void> {
+  await setMetaValue('offlineSyncQueue', queue);
+}

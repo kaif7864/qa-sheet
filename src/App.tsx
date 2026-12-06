@@ -22,13 +22,16 @@ import {
   exportSheetAsJson,
   formatRowForClipboard,
 } from './utils/export';
+import { FilterRule, SortConfig, applyFiltersAndSort } from './utils/filterSort';
 import {
   deleteCustomTemplate,
   deleteSheetLocal,
   getAllSheets,
   getCustomTemplates,
   getMetaValue,
+  getOfflineSyncQueue,
   saveCustomTemplate,
+  saveOfflineSyncQueue,
   saveSheetLocal,
   setMetaValue,
 } from './storage/indexedDb';
@@ -52,6 +55,7 @@ import {
   remoteUpdateCell,
   remoteUpdateSheetMeta,
   remoteUpsertColumn,
+  remoteUpsertRow,
   saveRemoteTemplate,
   uploadAttachmentToCloudinary,
 } from './storage/syncClient';
@@ -106,6 +110,8 @@ export const App: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('');
   const [activeStatusColId, setActiveStatusColId] = useState<string | null>(null);
   const [statusFilterTagId, setStatusFilterTagId] = useState<string | null>(null);
+  const [filterRules, setFilterRules] = useState<FilterRule[]>([]);
+  const [sort, setSort] = useState<SortConfig | null>(null);
 
   const [columnModalState, setColumnModalState] = useState<{
     open: boolean;
@@ -136,6 +142,8 @@ export const App: React.FC = () => {
 
   const activeSheetIdRef = useRef(activeSheetId);
   activeSheetIdRef.current = activeSheetId;
+  const sheetsRef = useRef(sheets);
+  sheetsRef.current = sheets;
   const userNameRef = useRef(userName);
   userNameRef.current = userName;
   const syncOnlineRef = useRef(syncStatus.online);
@@ -158,34 +166,267 @@ export const App: React.FC = () => {
     document.documentElement.classList.toggle('dark', isDark);
   }, [isDark]);
 
-  const handleUpdateSettings = useCallback((next: AppSettings) => {
-    const turningAutoSaveOn = !settingsRef.current.autoSaveCloud && next.autoSaveCloud;
-    setSettings(next);
-    saveSettings(next);
-    if (turningAutoSaveOn) {
-      const target = sheets.find((s) => s.id === activeSheetIdRef.current);
-      if (target) {
-        void pushSheetToServer(target)
-          .then((synced) => {
-            void saveSheetLocal(synced);
-            setSheets((prev) => prev.map((s) => (s.id === synced.id ? synced : s)));
-          })
-          .catch(() => {});
-      }
-    }
-  }, [sheets]);
-
-  const handleToggleQuickTheme = useCallback(() => {
-    const nextTheme = isDark ? 'light' : 'dark';
-    handleUpdateSettings({ ...settingsRef.current, theme: nextTheme });
-  }, [isDark, handleUpdateSettings]);
-
   const cellDebounceTimers = useRef<Map<string, number>>(new Map());
   const metaDebounceTimer = useRef<number | null>(null);
   const resizeDebounceTimer = useRef<number | null>(null);
   const wsControllerRef = useRef<ReturnType<typeof createSyncSocket> | null>(null);
   const pendingSheetCreatesRef = useRef<Map<string, Promise<void>>>(new Map());
   const pendingRowAddsRef = useRef<Map<string, Promise<void>>>(new Map());
+  const pendingRowDeletesRef = useRef<Set<string>>(new Set());
+  const unsyncedRowKeysRef = useRef<Set<string>>(new Set());
+  const dirtyRowKeysRef = useRef<Set<string>>(new Set());
+  const unsyncedSheetIdsRef = useRef<Set<string>>(new Set());
+  const dirtySheetMetaIdsRef = useRef<Set<string>>(new Set());
+  const localPushingSheetsRef = useRef<Set<string>>(new Set());
+  const activeCloudWritesRef = useRef(0);
+  const offlineAuthCachedRef = useRef(false);
+
+  const persistOfflineQueue = useCallback(() => {
+    void saveOfflineSyncQueue({
+      unsyncedSheetIds: Array.from(unsyncedSheetIdsRef.current),
+      unsyncedRowKeys: Array.from(unsyncedRowKeysRef.current),
+      dirtyRowKeys: Array.from(dirtyRowKeysRef.current),
+      pendingDeleteRowKeys: Array.from(pendingRowDeletesRef.current),
+      dirtySheetMetaIds: Array.from(dirtySheetMetaIdsRef.current),
+    }).catch(() => {});
+  }, []);
+
+  const runTrackedCloudWrite = useCallback(async <T,>(fn: () => Promise<T>): Promise<T> => {
+    activeCloudWritesRef.current += 1;
+    try {
+      return await fn();
+    } finally {
+      activeCloudWritesRef.current = Math.max(0, activeCloudWritesRef.current - 1);
+    }
+  }, []);
+
+  const preserveLocalImagePreviews = useCallback(
+    (incomingRow: SheetRow, localRow?: SheetRow): SheetRow => {
+      if (!localRow) return incomingRow;
+      const mergedCells = Object.fromEntries(
+        Object.entries(incomingRow.cells).map(([colId, val]) => {
+          if (Array.isArray(val) && Array.isArray(localRow.cells[colId])) {
+            const localImgs = localRow.cells[colId] as ImageAttachment[];
+            const merged = (val as ImageAttachment[]).map((img) => {
+              const localMatch = localImgs.find((li) => li.id === img.id);
+              return localMatch?.dataUrl ? { ...img, dataUrl: localMatch.dataUrl } : img;
+            });
+            return [colId, merged];
+          }
+          return [colId, val];
+        })
+      );
+      return { ...incomingRow, cells: mergedCells };
+    },
+    []
+  );
+
+  const pushSheetSafely = useCallback(
+    async (sheet: Sheet): Promise<Sheet> => {
+      localPushingSheetsRef.current.add(sheet.id);
+      try {
+        const synced = await runTrackedCloudWrite(() => pushSheetToServer(sheet));
+        unsyncedSheetIdsRef.current.delete(synced.id);
+        dirtySheetMetaIdsRef.current.delete(synced.id);
+        for (const key of Array.from(unsyncedRowKeysRef.current)) {
+          if (key.startsWith(`${synced.id}:`)) unsyncedRowKeysRef.current.delete(key);
+        }
+        for (const key of Array.from(dirtyRowKeysRef.current)) {
+          if (key.startsWith(`${synced.id}:`)) dirtyRowKeysRef.current.delete(key);
+        }
+        for (const key of Array.from(pendingRowDeletesRef.current)) {
+          if (key.startsWith(`${synced.id}:`)) pendingRowDeletesRef.current.delete(key);
+        }
+        persistOfflineQueue();
+        await saveSheetLocal(synced);
+        setSheets((prev) => prev.map((s) => (s.id === synced.id ? synced : s)));
+        return synced;
+      } finally {
+        localPushingSheetsRef.current.delete(sheet.id);
+      }
+    },
+    [persistOfflineQueue, runTrackedCloudWrite]
+  );
+
+  const mergeAndReconcileSheets = useCallback(
+    async (
+      remoteSheets: Sheet[],
+      localSheets: Sheet[],
+      autoPushPending: boolean
+    ): Promise<Sheet[]> => {
+      const localById = new Map(localSheets.map((ls) => [ls.id, ls]));
+      const remoteById = new Map(remoteSheets.map((rs) => [rs.id, rs]));
+
+      // Clean up pending deletes that are already absent on server
+      for (const delKey of Array.from(pendingRowDeletesRef.current)) {
+        const sep = delKey.indexOf(':');
+        if (sep === -1) continue;
+        const sid = delKey.slice(0, sep);
+        const rid = delKey.slice(sep + 1);
+        const remoteSheet = remoteById.get(sid);
+        if (!remoteSheet || !remoteSheet.rows.some((r) => r.id === rid)) {
+          pendingRowDeletesRef.current.delete(delKey);
+        }
+      }
+
+      type ReplayAction =
+        | { type: 'pushSheet'; sheet: Sheet }
+        | { type: 'addRow'; sheetId: string; row: SheetRow }
+        | { type: 'upsertRow'; sheetId: string; row: SheetRow; columns: ColumnSchema[]; position: number }
+        | { type: 'deleteRow'; sheetId: string; rowId: string };
+
+      const replayQueue: ReplayAction[] = [];
+
+      const mergedSheets: Sheet[] = remoteSheets.map((rs) => {
+        const localSheet = localById.get(rs.id);
+        if (
+          localSheet &&
+          dirtySheetMetaIdsRef.current.has(rs.id) &&
+          localSheet.updatedAt >= rs.updatedAt
+        ) {
+          replayQueue.push({ type: 'pushSheet', sheet: localSheet });
+          const seqRows = renumberRowsSequentially(localSheet.rows);
+          return { ...localSheet, rows: seqRows, nextAutoNumber: getNextAutoNumber(seqRows) };
+        }
+        if (dirtySheetMetaIdsRef.current.has(rs.id) && localSheet && rs.updatedAt > localSheet.updatedAt) {
+          dirtySheetMetaIdsRef.current.delete(rs.id);
+        }
+
+        const localRowsById = new Map((localSheet?.rows ?? []).map((r) => [r.id, r]));
+        const syncedRows: SheetRow[] = [];
+
+        rs.rows.forEach((r, idx) => {
+          const rowKey = `${rs.id}:${r.id}`;
+          if (pendingRowDeletesRef.current.has(rowKey)) {
+            replayQueue.push({ type: 'deleteRow', sheetId: rs.id, rowId: r.id });
+            return;
+          }
+          const localRow = localRowsById.get(r.id);
+          if (localRow && dirtyRowKeysRef.current.has(rowKey) && localRow.updatedAt >= r.updatedAt) {
+            syncedRows.push(localRow);
+            replayQueue.push({
+              type: 'upsertRow',
+              sheetId: rs.id,
+              row: localRow,
+              columns: rs.columns,
+              position: idx,
+            });
+            return;
+          }
+          dirtyRowKeysRef.current.delete(rowKey);
+          syncedRows.push(preserveLocalImagePreviews(r, localRow));
+        });
+
+        const remoteRowIds = new Set(rs.rows.map((r) => r.id));
+        const unsyncedLocalRows = (localSheet?.rows ?? []).filter((r) => {
+          const rowKey = `${rs.id}:${r.id}`;
+          if (remoteRowIds.has(r.id) || pendingRowDeletesRef.current.has(rowKey)) {
+            unsyncedRowKeysRef.current.delete(rowKey);
+            return false;
+          }
+          return unsyncedRowKeysRef.current.has(rowKey);
+        });
+
+        for (const ur of unsyncedLocalRows) {
+          replayQueue.push({ type: 'addRow', sheetId: rs.id, row: ur });
+        }
+
+        const combinedRows = renumberRowsSequentially([...syncedRows, ...unsyncedLocalRows]);
+        return {
+          ...rs,
+          rows: combinedRows,
+          nextAutoNumber: getNextAutoNumber(combinedRows),
+        };
+      });
+
+      // Retain any sheets created offline that have not been pushed yet
+      for (const ls of localSheets) {
+        if (!remoteById.has(ls.id) && unsyncedSheetIdsRef.current.has(ls.id)) {
+          const seqRows = renumberRowsSequentially(ls.rows);
+          const normalizedLocal = {
+            ...ls,
+            rows: seqRows,
+            nextAutoNumber: getNextAutoNumber(seqRows),
+          };
+          mergedSheets.unshift(normalizedLocal);
+          replayQueue.push({ type: 'pushSheet', sheet: normalizedLocal });
+        } else if (remoteById.has(ls.id)) {
+          unsyncedSheetIdsRef.current.delete(ls.id);
+        }
+      }
+
+      persistOfflineQueue();
+      for (const ms of mergedSheets) {
+        await saveSheetLocal(ms);
+      }
+
+      if (autoPushPending && replayQueue.length > 0) {
+        void (async () => {
+          for (const action of replayQueue) {
+            try {
+              if (action.type === 'pushSheet') {
+                await pushSheetSafely(action.sheet);
+              } else if (action.type === 'addRow') {
+                const key = `${action.sheetId}:${action.row.id}`;
+                await runTrackedCloudWrite(async () => {
+                  await remoteAddRow(action.sheetId, action.row, undefined, action.row.createdBy);
+                });
+                unsyncedRowKeysRef.current.delete(key);
+                dirtyRowKeysRef.current.delete(key);
+                persistOfflineQueue();
+              } else if (action.type === 'upsertRow') {
+                const key = `${action.sheetId}:${action.row.id}`;
+                const syncedLocalRow = await runTrackedCloudWrite(() =>
+                  remoteUpsertRow(action.sheetId, action.row, action.columns, action.position)
+                );
+                dirtyRowKeysRef.current.delete(key);
+                persistOfflineQueue();
+                setSheets((prev) =>
+                  prev.map((s) => {
+                    if (s.id !== action.sheetId) return s;
+                    const next = {
+                      ...s,
+                      rows: s.rows.map((r) => (r.id === syncedLocalRow.id ? syncedLocalRow : r)),
+                      syncedAt: Date.now(),
+                    };
+                    void saveSheetLocal(next);
+                    return next;
+                  })
+                );
+              } else if (action.type === 'deleteRow') {
+                const key = `${action.sheetId}:${action.rowId}`;
+                await runTrackedCloudWrite(() => remoteDeleteRow(action.sheetId, action.rowId));
+                pendingRowDeletesRef.current.delete(key);
+                persistOfflineQueue();
+              }
+            } catch {
+              // Keep failed entries in IndexedDB queue for the next reconnect/pull
+            }
+          }
+        })();
+      }
+
+      return mergedSheets;
+    },
+    [persistOfflineQueue, preserveLocalImagePreviews, pushSheetSafely, runTrackedCloudWrite]
+  );
+
+  const handleUpdateSettings = useCallback((next: AppSettings) => {
+    const turningAutoSaveOn = !settingsRef.current.autoSaveCloud && next.autoSaveCloud;
+    setSettings(next);
+    saveSettings(next);
+    if (turningAutoSaveOn) {
+      const target = sheetsRef.current.find((s) => s.id === activeSheetIdRef.current);
+      if (target) {
+        void pushSheetSafely(target).catch(() => {});
+      }
+    }
+  }, [pushSheetSafely]);
+
+  const handleToggleQuickTheme = useCallback(() => {
+    const nextTheme = isDark ? 'light' : 'dark';
+    handleUpdateSettings({ ...settingsRef.current, theme: nextTheme });
+  }, [isDark, handleUpdateSettings]);
 
   // 5-step Undo/Redo history per sheet
   const MAX_HISTORY_STEPS = 5;
@@ -330,6 +571,7 @@ export const App: React.FC = () => {
     }
 
     if (event.type === 'db:column_delete') {
+      if (localPushingSheetsRef.current.has(event.sheetId)) return;
       setSheets((prev) =>
         prev.map((s) => {
           if (s.id !== event.sheetId) return s;
@@ -346,38 +588,29 @@ export const App: React.FC = () => {
     }
 
     if (event.type === 'db:row_upsert') {
+      const rowKey = `${event.sheetId}:${event.row.id}`;
+      if (pendingRowDeletesRef.current.has(rowKey)) return;
       setSheets((prev) =>
         prev.map((s) => {
           if (s.id !== event.sheetId) return s;
           const existing = s.rows.find((r) => r.id === event.row.id);
           let nextRows: SheetRow[];
           if (existing) {
-            // Skip overwriting while user is actively typing in this row
+            // Skip overwriting while user is actively typing in this row or local edit is newer
             const hasPendingTyping = Array.from(cellDebounceTimers.current.keys()).some((k) =>
               k.startsWith(`${event.sheetId}:${event.row.id}:`)
             );
-            if (hasPendingTyping) {
+            if (
+              hasPendingTyping ||
+              (dirtyRowKeysRef.current.has(`${event.sheetId}:${event.row.id}`) &&
+                existing.updatedAt >= event.row.updatedAt) ||
+              (activeCloudWritesRef.current > 0 && existing.updatedAt > event.row.updatedAt)
+            ) {
               return s;
             }
             nextRows = s.rows.map((r) =>
               r.id === event.row.id
-                ? {
-                    ...event.row,
-                    // Preserve local dataUrls on matching image ids for snappy preview
-                    cells: Object.fromEntries(
-                      Object.entries(event.row.cells).map(([colId, val]) => {
-                        if (Array.isArray(val) && Array.isArray(r.cells[colId])) {
-                          const localImgs = r.cells[colId] as ImageAttachment[];
-                          const merged = (val as ImageAttachment[]).map((img) => {
-                            const localMatch = localImgs.find((li) => li.id === img.id);
-                            return localMatch?.dataUrl ? { ...img, dataUrl: localMatch.dataUrl } : img;
-                          });
-                          return [colId, merged];
-                        }
-                        return [colId, val];
-                      })
-                    ),
-                  }
+                ? preserveLocalImagePreviews(event.row, r)
                 : r
             );
           } else {
@@ -400,6 +633,11 @@ export const App: React.FC = () => {
     }
 
     if (event.type === 'db:row_delete') {
+      if (localPushingSheetsRef.current.has(event.sheetId)) return;
+      const delKey = `${event.sheetId}:${event.rowId}`;
+      unsyncedRowKeysRef.current.delete(delKey);
+      dirtyRowKeysRef.current.delete(delKey);
+      persistOfflineQueue();
       setSheets((prev) =>
         prev.map((s) => {
           if (s.id !== event.sheetId) return s;
@@ -417,7 +655,7 @@ export const App: React.FC = () => {
         })
       );
     }
-  }, []);
+  }, [persistOfflineQueue, preserveLocalImagePreviews]);
 
   const verifiedEmailRef = useRef<string | null>(null);
 
@@ -481,13 +719,25 @@ export const App: React.FC = () => {
       try {
         const member = await fetchMyMembership(email);
         if (cancelled) return;
+        offlineAuthCachedRef.current = false;
         verifiedEmailRef.current = member ? email : null;
+        void setMetaValue('cachedMembership', member);
         setMembership(member);
         if (member?.name && !localStorage.getItem('qa_tester_name')) {
           setUserName(member.name);
         }
       } catch {
-        if (!cancelled) {
+        if (cancelled) return;
+        // Offline fallback: reuse last verified membership for this exact signed-in email
+        const cached = await getMetaValue<TeamMember | null>('cachedMembership').catch(() => null);
+        if (!cancelled && cached && cached.email.toLowerCase() === email) {
+          offlineAuthCachedRef.current = true;
+          verifiedEmailRef.current = email;
+          setMembership(cached);
+          if (cached.name && !localStorage.getItem('qa_tester_name')) {
+            setUserName(cached.name);
+          }
+        } else if (!cancelled) {
           verifiedEmailRef.current = null;
           setMembership(null);
         }
@@ -504,7 +754,9 @@ export const App: React.FC = () => {
 
   const handleSignOut = async () => {
     await signOutUser();
+    offlineAuthCachedRef.current = false;
     verifiedEmailRef.current = null;
+    void setMetaValue('cachedMembership', null);
     setMembership(null);
     setSheets([]);
     setActiveSheetId('');
@@ -520,16 +772,17 @@ export const App: React.FC = () => {
     let initialLoadDone = false;
     let lastAutoPullAt = 0;
 
+    const hasBusyWrites = () =>
+      cellDebounceTimers.current.size > 0 ||
+      pendingSheetCreatesRef.current.size > 0 ||
+      pendingRowAddsRef.current.size > 0 ||
+      localPushingSheetsRef.current.size > 0 ||
+      activeCloudWritesRef.current > 0;
+
     const silentAutoPull = async () => {
       if (cancelled || !initialLoadDone) return;
       if (!settingsRef.current.autoSaveCloud) return;
-      if (
-        cellDebounceTimers.current.size > 0 ||
-        pendingSheetCreatesRef.current.size > 0 ||
-        pendingRowAddsRef.current.size > 0
-      ) {
-        return;
-      }
+      if (hasBusyWrites()) return;
       const now = Date.now();
       if (now - lastAutoPullAt < 4000) return;
       lastAutoPullAt = now;
@@ -540,14 +793,19 @@ export const App: React.FC = () => {
           fetchRemoteTemplates(),
         ]);
         if (cancelled) return;
-        const normalized = remoteSheets.map((s) => {
-          const seqRows = renumberRowsSequentially(s.rows);
-          return { ...s, rows: seqRows, nextAutoNumber: getNextAutoNumber(seqRows) };
-        });
-        for (const rs of normalized) {
-          await saveSheetLocal(rs);
-        }
-        setSheets(normalized);
+        // Re-check after network roundtrip so in-flight user edits/adds are never overwritten
+        if (hasBusyWrites()) return;
+        // Guard against transient empty RLS read wiping local sheets
+        if (remoteSheets.length === 0 && sheetsRef.current.length > 0) return;
+
+        const mergedRemote = await mergeAndReconcileSheets(
+          remoteSheets,
+          sheetsRef.current,
+          settingsRef.current.autoSaveCloud
+        );
+        if (cancelled) return;
+        setSheets(mergedRemote);
+
         if (remoteTemplates.length > 0) {
           for (const rt of remoteTemplates) {
             await saveCustomTemplate(rt);
@@ -565,10 +823,29 @@ export const App: React.FC = () => {
       }
     };
     const onOnline = () => {
+      lastAutoPullAt = 0;
+      void refreshServerStatus();
+      if (offlineAuthCachedRef.current && membership?.email) {
+        void fetchMyMembership(membership.email)
+          .then((member) => {
+            if (cancelled) return;
+            offlineAuthCachedRef.current = false;
+            void setMetaValue('cachedMembership', member);
+            if (!member) {
+              verifiedEmailRef.current = null;
+              setMembership(null);
+            }
+          })
+          .catch(() => {});
+      }
       void silentAutoPull();
+    };
+    const onOffline = () => {
+      setSyncStatus((prev) => ({ ...prev, online: false, checkedAt: Date.now() }));
     };
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
 
     const socket = createSyncSocket({
       getJoinPayload: () => ({
@@ -590,14 +867,20 @@ export const App: React.FC = () => {
     (async () => {
       try {
         const urlSheetId = new URLSearchParams(window.location.search).get('sheet');
-        const [health, localSheets, localTemplates, savedActiveId] = await Promise.all([
+        const [health, localSheets, localTemplates, savedActiveId, savedQueue] = await Promise.all([
           checkServerHealth(),
           getAllSheets(),
           getCustomTemplates(),
           getMetaValue<string>('activeSheetId'),
+          getOfflineSyncQueue(),
         ]);
 
         if (cancelled) return;
+        unsyncedSheetIdsRef.current = new Set(savedQueue.unsyncedSheetIds);
+        unsyncedRowKeysRef.current = new Set(savedQueue.unsyncedRowKeys);
+        dirtyRowKeysRef.current = new Set(savedQueue.dirtyRowKeys);
+        pendingRowDeletesRef.current = new Set(savedQueue.pendingDeleteRowKeys);
+        dirtySheetMetaIdsRef.current = new Set(savedQueue.dirtySheetMetaIds);
         setSyncStatus(health);
 
         let initialSheets = localSheets;
@@ -611,16 +894,24 @@ export const App: React.FC = () => {
             ]);
 
             if (remoteSheets.length > 0) {
-              for (const rs of remoteSheets) {
-                await saveSheetLocal(rs);
-              }
-              initialSheets = remoteSheets;
+              initialSheets = await mergeAndReconcileSheets(
+                remoteSheets,
+                localSheets,
+                settingsRef.current.autoSaveCloud
+              );
             } else if (localSheets.length > 0) {
               // Seed server with existing local sheets if remote DB was blank
               const pushed: Sheet[] = [];
               for (const ls of localSheets) {
-                pushed.push(await pushSheetToServer(ls));
+                const saved = await pushSheetToServer(ls);
+                unsyncedSheetIdsRef.current.delete(saved.id);
+                dirtySheetMetaIdsRef.current.delete(saved.id);
+                pushed.push(saved);
               }
+              unsyncedRowKeysRef.current.clear();
+              dirtyRowKeysRef.current.clear();
+              pendingRowDeletesRef.current.clear();
+              persistOfflineQueue();
               initialSheets = pushed;
             }
 
@@ -655,9 +946,13 @@ export const App: React.FC = () => {
               await saveSheetLocal(saved);
               initialSheets = [saved];
             } catch {
+              unsyncedSheetIdsRef.current.add(defaultSheet.id);
+              persistOfflineQueue();
               initialSheets = [defaultSheet];
             }
           } else {
+            unsyncedSheetIdsRef.current.add(defaultSheet.id);
+            persistOfflineQueue();
             initialSheets = [defaultSheet];
           }
         }
@@ -686,10 +981,18 @@ export const App: React.FC = () => {
       cancelled = true;
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
       socket.close();
       wsControllerRef.current = null;
     };
-  }, [membership?.email, starterTemplates, handleWsEvent]);
+  }, [
+    membership?.email,
+    starterTemplates,
+    handleWsEvent,
+    mergeAndReconcileSheets,
+    persistOfflineQueue,
+    refreshServerStatus,
+  ]);
 
   // Keep URL ?sheet=<id> and WebSocket room membership updated
   useEffect(() => {
@@ -717,35 +1020,29 @@ export const App: React.FC = () => {
 
   const applySnapshot = useCallback(
     (sheetId: string, snap: SheetSnapshot) => {
-      let updatedSheet: Sheet | null = null;
+      const current = sheetsRef.current.find((s) => s.id === sheetId);
+      if (!current) return;
+      const updatedSheet: Sheet = {
+        ...current,
+        name: snap.name,
+        columns: snap.columns,
+        rows: renumberRowsSequentially(snap.rows),
+        nextAutoNumber: snap.nextAutoNumber,
+        updatedAt: Date.now(),
+      };
+      void saveSheetLocal(updatedSheet);
       setSheets((prev) =>
-        prev.map((s) => {
-          if (s.id !== sheetId) return s;
-          updatedSheet = {
-            ...s,
-            name: snap.name,
-            columns: snap.columns,
-            rows: renumberRowsSequentially(snap.rows),
-            nextAutoNumber: snap.nextAutoNumber,
-            updatedAt: Date.now(),
-          };
-          void saveSheetLocal(updatedSheet);
-          return updatedSheet;
-        })
+        prev.map((s) => (s.id === sheetId ? updatedSheet : s))
       );
-      if (updatedSheet && settingsRef.current.autoSaveCloud) {
-        const toSync = updatedSheet as Sheet;
-        void pushSheetToServer(toSync)
-          .then((synced) => {
-            void saveSheetLocal(synced);
-            setSheets((prev) => prev.map((s) => (s.id === synced.id ? synced : s)));
-          })
-          .catch((err) => {
-            showToast(err instanceof Error ? `Sync failed: ${err.message}` : 'Sync failed');
-          });
+      if (settingsRef.current.autoSaveCloud) {
+        dirtySheetMetaIdsRef.current.add(sheetId);
+        persistOfflineQueue();
+        void pushSheetSafely(updatedSheet).catch((err) => {
+          showToast(err instanceof Error ? `Sync failed: ${err.message}` : 'Sync failed');
+        });
       }
     },
-    [showToast]
+    [persistOfflineQueue, pushSheetSafely, showToast]
   );
 
   const handleUndo = useCallback(() => {
@@ -820,6 +1117,8 @@ export const App: React.FC = () => {
     setSearchQuery('');
     setStatusFilterTagId(null);
     setActiveStatusColId(null);
+    setFilterRules([]);
+    setSort(null);
     setDrawerRowId(null);
     setLightbox(null);
   }, [activeSheetId]);
@@ -844,11 +1143,11 @@ export const App: React.FC = () => {
     setSheets((prev) => [created, ...prev]);
     setActiveSheetId(created.id);
     if (settingsRef.current.autoSaveCloud) {
+      unsyncedSheetIdsRef.current.add(created.id);
+      persistOfflineQueue();
       const p = (async () => {
         try {
-          const synced = await pushSheetToServer(created);
-          await saveSheetLocal(synced);
-          setSheets((prev) => prev.map((s) => (s.id === synced.id ? synced : s)));
+          await pushSheetSafely(created);
         } catch (err) {
           showToast(
             err instanceof Error ? `Cloud sync pending: ${err.message}` : 'Cloud sync pending'
@@ -886,12 +1185,16 @@ export const App: React.FC = () => {
     const targetId = activeSheetId;
     updateActiveSheet((s) => ({ ...s, name }));
     if (settingsRef.current.autoSaveCloud) {
+      dirtySheetMetaIdsRef.current.add(targetId);
+      persistOfflineQueue();
       if (metaDebounceTimer.current) window.clearTimeout(metaDebounceTimer.current);
       metaDebounceTimer.current = window.setTimeout(() => {
         void (async () => {
           try {
             await pendingSheetCreatesRef.current.get(targetId);
-            await remoteUpdateSheetMeta(targetId, name);
+            await runTrackedCloudWrite(() => remoteUpdateSheetMeta(targetId, name));
+            dirtySheetMetaIdsRef.current.delete(targetId);
+            persistOfflineQueue();
             markSheetSynced(targetId);
           } catch (err) {
             showToast(err instanceof Error ? `Auto-save failed: ${err.message}` : 'Auto-save failed');
@@ -905,26 +1208,30 @@ export const App: React.FC = () => {
     pushUndoSnapshot(activeSheet);
     const isEdit = Boolean(columnModalState.editing);
     const targetSheetId = activeSheetId;
-    let position: number | undefined;
+    const current = sheetsRef.current.find((s) => s.id === targetSheetId);
+    const existingIdx = current?.columns.findIndex((c) => c.id === column.id) ?? -1;
+    const position = existingIdx !== -1 ? existingIdx : (current?.columns.length ?? 0);
 
     updateActiveSheet((sheet) => {
-      const existingIdx = sheet.columns.findIndex((c) => c.id === column.id);
-      if (existingIdx !== -1) {
-        position = existingIdx;
+      const idx = sheet.columns.findIndex((c) => c.id === column.id);
+      if (idx !== -1) {
         return {
           ...sheet,
           columns: sheet.columns.map((c) => (c.id === column.id ? column : c)),
         };
       }
-      position = sheet.columns.length;
       return { ...sheet, columns: [...sheet.columns, column] };
     });
 
     if (settingsRef.current.autoSaveCloud) {
+      dirtySheetMetaIdsRef.current.add(targetSheetId);
+      persistOfflineQueue();
       void (async () => {
         try {
           await pendingSheetCreatesRef.current.get(targetSheetId);
-          await remoteUpsertColumn(targetSheetId, column, position);
+          await runTrackedCloudWrite(() => remoteUpsertColumn(targetSheetId, column, position));
+          dirtySheetMetaIdsRef.current.delete(targetSheetId);
+          persistOfflineQueue();
           markSheetSynced(targetSheetId);
         } catch (err) {
           showToast(err instanceof Error ? `Auto-save failed: ${err.message}` : 'Auto-save failed');
@@ -938,23 +1245,35 @@ export const App: React.FC = () => {
   const handleMoveColumn = (columnId: string, direction: 'left' | 'right') => {
     pushUndoSnapshot(activeSheet);
     const targetSheetId = activeSheetId;
-    let orderedIds: string[] | null = null;
+    const current = sheetsRef.current.find((s) => s.id === targetSheetId);
+    if (!current) return;
+    const idx = current.columns.findIndex((c) => c.id === columnId);
+    if (idx === -1) return;
+    const targetIdx = direction === 'left' ? idx - 1 : idx + 1;
+    if (targetIdx < 0 || targetIdx >= current.columns.length) return;
+    const reordered = [...current.columns];
+    [reordered[idx], reordered[targetIdx]] = [reordered[targetIdx], reordered[idx]];
+    const orderedIds = reordered.map((c) => c.id);
+
     updateActiveSheet((sheet) => {
-      const idx = sheet.columns.findIndex((c) => c.id === columnId);
-      if (idx === -1) return sheet;
-      const targetIdx = direction === 'left' ? idx - 1 : idx + 1;
-      if (targetIdx < 0 || targetIdx >= sheet.columns.length) return sheet;
+      const curIdx = sheet.columns.findIndex((c) => c.id === columnId);
+      if (curIdx === -1) return sheet;
+      const curTargetIdx = direction === 'left' ? curIdx - 1 : curIdx + 1;
+      if (curTargetIdx < 0 || curTargetIdx >= sheet.columns.length) return sheet;
       const next = [...sheet.columns];
-      [next[idx], next[targetIdx]] = [next[targetIdx], next[idx]];
-      orderedIds = next.map((c) => c.id);
+      [next[curIdx], next[curTargetIdx]] = [next[curTargetIdx], next[curIdx]];
       return { ...sheet, columns: next };
     });
-    if (orderedIds && settingsRef.current.autoSaveCloud) {
-      const ids = orderedIds;
+
+    if (settingsRef.current.autoSaveCloud) {
+      dirtySheetMetaIdsRef.current.add(targetSheetId);
+      persistOfflineQueue();
       void (async () => {
         try {
           await pendingSheetCreatesRef.current.get(targetSheetId);
-          await remoteReorderColumns(targetSheetId, ids);
+          await runTrackedCloudWrite(() => remoteReorderColumns(targetSheetId, orderedIds));
+          dirtySheetMetaIdsRef.current.delete(targetSheetId);
+          persistOfflineQueue();
           markSheetSynced(targetSheetId);
         } catch (err) {
           showToast(err instanceof Error ? `Auto-save failed: ${err.message}` : 'Auto-save failed');
@@ -966,32 +1285,41 @@ export const App: React.FC = () => {
   const handleDuplicateColumn = (columnId: string) => {
     pushUndoSnapshot(activeSheet);
     const targetSheetId = activeSheetId;
-    let clonedCol: ColumnSchema | null = null;
-    let orderedIds: string[] | null = null;
+    const current = sheetsRef.current.find((s) => s.id === targetSheetId);
+    if (!current) return;
+    const idx = current.columns.findIndex((c) => c.id === columnId);
+    if (idx === -1) return;
+    const orig = current.columns[idx];
+    const clonedCol: ColumnSchema = {
+      ...orig,
+      id: createId('col'),
+      name: `${orig.name} (Copy)`,
+      options: orig.options?.map((o) => ({ ...o, id: createId('tag') })),
+    };
+    const nextCols = [...current.columns];
+    nextCols.splice(idx + 1, 0, clonedCol);
+    const orderedIds = nextCols.map((c) => c.id);
 
     updateActiveSheet((sheet) => {
-      const idx = sheet.columns.findIndex((c) => c.id === columnId);
-      if (idx === -1) return sheet;
-      const orig = sheet.columns[idx];
-      clonedCol = {
-        ...orig,
-        id: createId('col'),
-        name: `${orig.name} (Copy)`,
-        options: orig.options?.map((o) => ({ ...o, id: createId('tag') })),
-      };
+      const curIdx = sheet.columns.findIndex((c) => c.id === columnId);
+      if (curIdx === -1) return sheet;
       const next = [...sheet.columns];
-      next.splice(idx + 1, 0, clonedCol);
-      orderedIds = next.map((c) => c.id);
+      next.splice(curIdx + 1, 0, clonedCol);
       return { ...sheet, columns: next };
     });
 
-    if (clonedCol && settingsRef.current.autoSaveCloud) {
-      const colSnap = clonedCol;
+    if (settingsRef.current.autoSaveCloud) {
+      dirtySheetMetaIdsRef.current.add(targetSheetId);
+      persistOfflineQueue();
       void (async () => {
         try {
           await pendingSheetCreatesRef.current.get(targetSheetId);
-          await remoteUpsertColumn(targetSheetId, colSnap);
-          if (orderedIds) await remoteReorderColumns(targetSheetId, orderedIds);
+          await runTrackedCloudWrite(async () => {
+            await remoteUpsertColumn(targetSheetId, clonedCol);
+            await remoteReorderColumns(targetSheetId, orderedIds);
+          });
+          dirtySheetMetaIdsRef.current.delete(targetSheetId);
+          persistOfflineQueue();
           markSheetSynced(targetSheetId);
         } catch (err) {
           showToast(err instanceof Error ? `Auto-save failed: ${err.message}` : 'Auto-save failed');
@@ -1011,10 +1339,14 @@ export const App: React.FC = () => {
       };
     });
     if (settingsRef.current.autoSaveCloud) {
+      dirtySheetMetaIdsRef.current.add(targetSheetId);
+      persistOfflineQueue();
       void (async () => {
         try {
           await pendingSheetCreatesRef.current.get(targetSheetId);
-          await remoteDeleteColumn(targetSheetId, columnId);
+          await runTrackedCloudWrite(() => remoteDeleteColumn(targetSheetId, columnId));
+          dirtySheetMetaIdsRef.current.delete(targetSheetId);
+          persistOfflineQueue();
           markSheetSynced(targetSheetId);
         } catch (err) {
           showToast(err instanceof Error ? `Auto-save failed: ${err.message}` : 'Auto-save failed');
@@ -1026,29 +1358,23 @@ export const App: React.FC = () => {
 
   const handleResizeColumn = (columnId: string, width: number) => {
     const targetSheetId = activeSheetId;
-    let updatedCol: ColumnSchema | null = null;
-    let colPos = 0;
+    const current = sheetsRef.current.find((s) => s.id === targetSheetId);
+    const colPos = current?.columns.findIndex((c) => c.id === columnId) ?? -1;
+    const existingCol = colPos !== -1 && current ? current.columns[colPos] : null;
+    const colSnapshot: ColumnSchema | null = existingCol ? { ...existingCol, width } : null;
 
     updateActiveSheet((sheet) => ({
       ...sheet,
-      columns: sheet.columns.map((c, idx) => {
-        if (c.id === columnId) {
-          updatedCol = { ...c, width };
-          colPos = idx;
-          return updatedCol;
-        }
-        return c;
-      }),
+      columns: sheet.columns.map((c) => (c.id === columnId ? { ...c, width } : c)),
     }));
 
-    if (updatedCol && settingsRef.current.autoSaveCloud) {
-      const colSnapshot = updatedCol;
+    if (colSnapshot && settingsRef.current.autoSaveCloud) {
       if (resizeDebounceTimer.current) window.clearTimeout(resizeDebounceTimer.current);
       resizeDebounceTimer.current = window.setTimeout(() => {
         void (async () => {
           try {
             await pendingSheetCreatesRef.current.get(targetSheetId);
-            await remoteUpsertColumn(targetSheetId, colSnapshot, colPos);
+            await runTrackedCloudWrite(() => remoteUpsertColumn(targetSheetId, colSnapshot, colPos));
             markSheetSynced(targetSheetId);
           } catch {
             // Non-critical width resize
@@ -1061,57 +1387,87 @@ export const App: React.FC = () => {
   const handleAddRow = async () => {
     pushUndoSnapshot(activeSheet);
     const targetSheetId = activeSheetId;
+    const targetSheet = sheetsRef.current.find((s) => s.id === targetSheetId) ?? activeSheet;
+    if (!targetSheet) return;
+
     const now = Date.now();
     const actor = getActorLabel();
-    let createdRow: SheetRow | null = null;
-
-    updateActiveSheet((sheet) => {
-      const cells: Record<string, CellValue> = {};
-      if (settingsRef.current.defaultFirstStatusTag) {
-        for (const col of sheet.columns) {
-          if (col.type === 'status' && col.options && col.options.length > 0) {
-            cells[col.id] = col.options[0].id;
-          }
+    const cells: Record<string, CellValue> = {};
+    if (settingsRef.current.defaultFirstStatusTag) {
+      for (const col of targetSheet.columns) {
+        if (col.type === 'status' && col.options && col.options.length > 0) {
+          cells[col.id] = col.options[0].id;
         }
       }
-      const nextNum = getNextAutoNumber(sheet.rows);
-      createdRow = {
-        id: createId('row'),
-        autoNumber: nextNum,
-        cells,
-        createdAt: now,
-        updatedAt: now,
-        createdBy: actor,
-        updatedBy: actor,
-      };
+    }
+    const nextNum = getNextAutoNumber(targetSheet.rows);
+    const createdRow: SheetRow = {
+      id: createId('row'),
+      autoNumber: nextNum,
+      cells,
+      createdAt: now,
+      updatedAt: now,
+      createdBy: actor,
+      updatedBy: actor,
+    };
+    const rowKey = `${targetSheetId}:${createdRow.id}`;
+    unsyncedRowKeysRef.current.add(rowKey);
+    persistOfflineQueue();
+
+    updateActiveSheet((sheet) => {
+      const seqNum = getNextAutoNumber(sheet.rows);
       return {
         ...sheet,
-        rows: [...sheet.rows, createdRow],
-        nextAutoNumber: nextNum + 1,
+        rows: [...sheet.rows, { ...createdRow, autoNumber: seqNum }],
+        nextAutoNumber: seqNum + 1,
       };
     });
 
-    if (createdRow && settingsRef.current.autoSaveCloud) {
-      const snap = createdRow as SheetRow;
+    if (settingsRef.current.autoSaveCloud) {
       const p = (async () => {
         try {
           await pendingSheetCreatesRef.current.get(targetSheetId);
-          const serverRow = await remoteAddRow(targetSheetId, snap, undefined, actor);
-          if (serverRow && serverRow.autoNumber !== snap.autoNumber) {
-            updateActiveSheet((sheet) => ({
-              ...sheet,
-              rows: sheet.rows.map((r) => (r.id === serverRow.id ? serverRow : r)),
-              nextAutoNumber: Math.max(sheet.nextAutoNumber, serverRow.autoNumber + 1),
-            }));
+          const serverRow = await runTrackedCloudWrite(() =>
+            remoteAddRow(targetSheetId, createdRow, undefined, actor)
+          );
+          unsyncedRowKeysRef.current.delete(rowKey);
+          persistOfflineQueue();
+          if (serverRow) {
+            setSheets((prev) =>
+              prev.map((sheet) => {
+                if (sheet.id !== targetSheetId) return sheet;
+                const localRow = sheet.rows.find((r) => r.id === serverRow.id);
+                if (!localRow) return sheet;
+                // Merge server metadata/autoNumber without clobbering newer local cell edits
+                const nextRows = sheet.rows.map((r) =>
+                  r.id === serverRow.id
+                    ? {
+                        ...r,
+                        autoNumber: serverRow.autoNumber,
+                        cells: r.updatedAt > createdRow.updatedAt ? r.cells : serverRow.cells,
+                      }
+                    : r
+                );
+                const next = {
+                  ...sheet,
+                  rows: nextRows,
+                  nextAutoNumber: Math.max(sheet.nextAutoNumber, serverRow.autoNumber + 1),
+                  syncedAt: Date.now(),
+                };
+                void saveSheetLocal(next);
+                return next;
+              })
+            );
+          } else {
+            markSheetSynced(targetSheetId);
           }
-          markSheetSynced(targetSheetId);
         } catch (err) {
           showToast(err instanceof Error ? `Auto-save failed: ${err.message}` : 'Auto-save failed');
         } finally {
-          pendingRowAddsRef.current.delete(snap.id);
+          pendingRowAddsRef.current.delete(createdRow.id);
         }
       })();
-      pendingRowAddsRef.current.set(snap.id, p);
+      pendingRowAddsRef.current.set(createdRow.id, p);
       await p;
     }
   };
@@ -1119,28 +1475,34 @@ export const App: React.FC = () => {
   const handleDuplicateRow = async (rowId: string) => {
     pushUndoSnapshot(activeSheet);
     const targetSheetId = activeSheetId;
+    const targetSheet = sheetsRef.current.find((s) => s.id === targetSheetId) ?? activeSheet;
+    if (!targetSheet) return;
+    const idx = targetSheet.rows.findIndex((r) => r.id === rowId);
+    if (idx === -1) return;
+
     const actor = getActorLabel();
-    let copyRow: SheetRow | null = null;
-    let insertPos: number | undefined;
+    const orig = targetSheet.rows[idx];
+    const now = Date.now();
+    const nextNum = getNextAutoNumber(targetSheet.rows);
+    const copyRow: SheetRow = {
+      id: createId('row'),
+      autoNumber: nextNum,
+      cells: JSON.parse(JSON.stringify(orig.cells)),
+      createdAt: now,
+      updatedAt: now,
+      createdBy: actor,
+      updatedBy: actor,
+    };
+    const insertPos = idx + 1;
+    const rowKey = `${targetSheetId}:${copyRow.id}`;
+    unsyncedRowKeysRef.current.add(rowKey);
+    persistOfflineQueue();
 
     updateActiveSheet((sheet) => {
-      const idx = sheet.rows.findIndex((r) => r.id === rowId);
-      if (idx === -1) return sheet;
-      const orig = sheet.rows[idx];
-      const now = Date.now();
-      const nextNum = getNextAutoNumber(sheet.rows);
-      copyRow = {
-        id: createId('row'),
-        autoNumber: nextNum,
-        cells: JSON.parse(JSON.stringify(orig.cells)),
-        createdAt: now,
-        updatedAt: now,
-        createdBy: actor,
-        updatedBy: actor,
-      };
-      insertPos = idx + 1;
+      const curIdx = sheet.rows.findIndex((r) => r.id === rowId);
+      const pos = curIdx === -1 ? sheet.rows.length : curIdx + 1;
       const inserted = [...sheet.rows];
-      inserted.splice(idx + 1, 0, copyRow);
+      inserted.splice(pos, 0, copyRow);
       const nextRows = renumberRowsSequentially(inserted);
       return {
         ...sheet,
@@ -1149,20 +1511,21 @@ export const App: React.FC = () => {
       };
     });
 
-    if (copyRow && settingsRef.current.autoSaveCloud) {
-      const snap = copyRow as SheetRow;
+    if (settingsRef.current.autoSaveCloud) {
       const p = (async () => {
         try {
           await pendingSheetCreatesRef.current.get(targetSheetId);
-          await remoteAddRow(targetSheetId, snap, insertPos, actor);
+          await runTrackedCloudWrite(() => remoteAddRow(targetSheetId, copyRow, insertPos, actor));
+          unsyncedRowKeysRef.current.delete(rowKey);
+          persistOfflineQueue();
           markSheetSynced(targetSheetId);
         } catch (err) {
           showToast(err instanceof Error ? `Auto-save failed: ${err.message}` : 'Auto-save failed');
         } finally {
-          pendingRowAddsRef.current.delete(snap.id);
+          pendingRowAddsRef.current.delete(copyRow.id);
         }
       })();
-      pendingRowAddsRef.current.set(snap.id, p);
+      pendingRowAddsRef.current.set(copyRow.id, p);
       await p;
     }
   };
@@ -1170,6 +1533,20 @@ export const App: React.FC = () => {
   const handleDeleteRow = (rowId: string) => {
     pushUndoSnapshot(activeSheet);
     const targetSheetId = activeSheetId;
+    const rowKey = `${targetSheetId}:${rowId}`;
+
+    for (const [k, timer] of cellDebounceTimers.current.entries()) {
+      if (k.startsWith(`${rowKey}:`)) {
+        window.clearTimeout(timer);
+        cellDebounceTimers.current.delete(k);
+      }
+    }
+
+    const wasUnsyncedOnly =
+      unsyncedRowKeysRef.current.has(rowKey) && !pendingRowAddsRef.current.has(rowId);
+    unsyncedRowKeysRef.current.delete(rowKey);
+    dirtyRowKeysRef.current.delete(rowKey);
+
     updateActiveSheet((sheet) => {
       const nextRows = renumberRowsSequentially(
         sheet.rows.filter((r) => r.id !== rowId)
@@ -1180,17 +1557,23 @@ export const App: React.FC = () => {
         nextAutoNumber: getNextAutoNumber(nextRows),
       };
     });
-    if (settingsRef.current.autoSaveCloud) {
+    if (settingsRef.current.autoSaveCloud && !wasUnsyncedOnly) {
+      pendingRowDeletesRef.current.add(rowKey);
+      persistOfflineQueue();
       void (async () => {
         try {
           await pendingSheetCreatesRef.current.get(targetSheetId);
           await pendingRowAddsRef.current.get(rowId);
-          await remoteDeleteRow(targetSheetId, rowId);
+          await runTrackedCloudWrite(() => remoteDeleteRow(targetSheetId, rowId));
+          pendingRowDeletesRef.current.delete(rowKey);
+          persistOfflineQueue();
           markSheetSynced(targetSheetId);
         } catch (err) {
           showToast(err instanceof Error ? `Auto-save failed: ${err.message}` : 'Auto-save failed');
         }
       })();
+    } else {
+      persistOfflineQueue();
     }
   };
 
@@ -1236,10 +1619,38 @@ export const App: React.FC = () => {
 
     if (!settingsRef.current.autoSaveCloud) return;
 
+    const rowKey = `${targetSheetId}:${rowId}`;
+    dirtyRowKeysRef.current.add(rowKey);
+    persistOfflineQueue();
+
     const syncCell = async (cellVal: CellValue) => {
-      await pendingSheetCreatesRef.current.get(targetSheetId);
-      await pendingRowAddsRef.current.get(rowId);
-      await remoteUpdateCell(targetSheetId, rowId, columnId, cellVal, actor);
+      await runTrackedCloudWrite(async () => {
+        await pendingSheetCreatesRef.current.get(targetSheetId);
+        await pendingRowAddsRef.current.get(rowId);
+        if (pendingRowDeletesRef.current.has(rowKey)) return;
+        if (unsyncedRowKeysRef.current.has(rowKey)) {
+          const localRow = sheetsRef.current
+            .find((s) => s.id === targetSheetId)
+            ?.rows.find((r) => r.id === rowId);
+          if (localRow) {
+            await remoteAddRow(
+              targetSheetId,
+              localRow,
+              undefined,
+              localRow.createdBy ?? actor
+            );
+            unsyncedRowKeysRef.current.delete(rowKey);
+          }
+        }
+        await remoteUpdateCell(targetSheetId, rowId, columnId, cellVal, actor);
+        const stillDebouncing = Array.from(cellDebounceTimers.current.keys()).some((k) =>
+          k.startsWith(`${rowKey}:`)
+        );
+        if (!stillDebouncing) {
+          dirtyRowKeysRef.current.delete(rowKey);
+        }
+        persistOfflineQueue();
+      });
       markSheetSynced(targetSheetId);
     };
 
@@ -1249,7 +1660,9 @@ export const App: React.FC = () => {
       const attachments = value as ImageAttachment[];
       const hasPendingUploads = attachments.some((img) => !img.remoteUrl && img.dataUrl);
       if (hasPendingUploads) {
-        void Promise.all(attachments.map((img) => uploadAttachmentToCloudinary(img)))
+        void runTrackedCloudWrite(() =>
+          Promise.all(attachments.map((img) => uploadAttachmentToCloudinary(img)))
+        )
           .then((uploadedList) => {
             const cleanForCloud = uploadedList.map((img) =>
               img.remoteUrl ? { ...img, dataUrl: undefined } : img
@@ -1322,27 +1735,31 @@ export const App: React.FC = () => {
   const handleAddTagOption = (columnId: string, option: TagOption) => {
     pushUndoSnapshot(activeSheet);
     const targetSheetId = activeSheetId;
-    let updatedCol: ColumnSchema | null = null;
-    let colPos = 0;
+    const current = sheetsRef.current.find((s) => s.id === targetSheetId);
+    const colPos = current?.columns.findIndex((c) => c.id === columnId) ?? -1;
+    const existingCol = colPos !== -1 && current ? current.columns[colPos] : null;
+    const colSnap: ColumnSchema | null = existingCol
+      ? { ...existingCol, options: [...(existingCol.options ?? []), option] }
+      : null;
 
     updateActiveSheet((sheet) => ({
       ...sheet,
-      columns: sheet.columns.map((col, idx) => {
-        if (col.id === columnId) {
-          updatedCol = { ...col, options: [...(col.options ?? []), option] };
-          colPos = idx;
-          return updatedCol;
-        }
-        return col;
-      }),
+      columns: sheet.columns.map((col) =>
+        col.id === columnId
+          ? { ...col, options: [...(col.options ?? []), option] }
+          : col
+      ),
     }));
 
-    if (updatedCol && settingsRef.current.autoSaveCloud) {
-      const colSnap = updatedCol;
+    if (colSnap && settingsRef.current.autoSaveCloud) {
+      dirtySheetMetaIdsRef.current.add(targetSheetId);
+      persistOfflineQueue();
       void (async () => {
         try {
           await pendingSheetCreatesRef.current.get(targetSheetId);
-          await remoteUpsertColumn(targetSheetId, colSnap, colPos);
+          await runTrackedCloudWrite(() => remoteUpsertColumn(targetSheetId, colSnap, colPos));
+          dirtySheetMetaIdsRef.current.delete(targetSheetId);
+          persistOfflineQueue();
           markSheetSynced(targetSheetId);
         } catch (err) {
           showToast(err instanceof Error ? `Auto-save failed: ${err.message}` : 'Auto-save failed');
@@ -1430,9 +1847,7 @@ export const App: React.FC = () => {
       setSheets((prev) => [imported, ...prev]);
       setActiveSheetId(imported.id);
       if (syncOnlineRef.current) {
-        const synced = await pushSheetToServer(imported);
-        await saveSheetLocal(synced);
-        setSheets((prev) => prev.map((s) => (s.id === synced.id ? synced : s)));
+        await pushSheetSafely(imported);
       }
       showToast(`Imported "${imported.name}"`);
     } catch (err) {
@@ -1444,9 +1859,7 @@ export const App: React.FC = () => {
     if (!activeSheet) return;
     setIsSyncing(true);
     try {
-      const synced = await pushSheetToServer(activeSheet);
-      await saveSheetLocal(synced);
-      setSheets((prev) => prev.map((s) => (s.id === synced.id ? synced : s)));
+      const synced = await pushSheetSafely(activeSheet);
       showToast(`Synced "${synced.name}" to Supabase & Cloudinary`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Sync push failed');
@@ -1464,14 +1877,28 @@ export const App: React.FC = () => {
         showToast('No sheets stored in database yet');
         return;
       }
-      for (const rs of remoteSheets) {
+      const localById = new Map(sheetsRef.current.map((ls) => [ls.id, ls]));
+      const merged = remoteSheets.map((rs) => {
+        const localRowsById = new Map((localById.get(rs.id)?.rows ?? []).map((r) => [r.id, r]));
+        const rows = renumberRowsSequentially(
+          rs.rows.map((r) => preserveLocalImagePreviews(r, localRowsById.get(r.id)))
+        );
+        return { ...rs, rows, nextAutoNumber: getNextAutoNumber(rows) };
+      });
+      for (const rs of merged) {
         await saveSheetLocal(rs);
       }
-      setSheets(remoteSheets);
-      if (!remoteSheets.some((s) => s.id === activeSheetId)) {
-        setActiveSheetId(remoteSheets[0].id);
+      unsyncedSheetIdsRef.current.clear();
+      unsyncedRowKeysRef.current.clear();
+      dirtyRowKeysRef.current.clear();
+      pendingRowDeletesRef.current.clear();
+      dirtySheetMetaIdsRef.current.clear();
+      persistOfflineQueue();
+      setSheets(merged);
+      if (!merged.some((s) => s.id === activeSheetId)) {
+        setActiveSheetId(merged[0].id);
       }
-      showToast(`Loaded ${remoteSheets.length} sheet(s) from Supabase`);
+      showToast(`Loaded ${merged.length} sheet(s) from Supabase`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Sync pull failed');
       await refreshServerStatus();
@@ -1494,46 +1921,16 @@ export const App: React.FC = () => {
 
   const filteredRows = useMemo(() => {
     if (!activeSheet) return [];
-    const statusCols = activeSheet.columns.filter((c) => c.type === 'status');
-    const filterCol =
-      statusCols.find((c) => c.id === activeStatusColId) ?? statusCols[0] ?? null;
-    const q = searchQuery.trim().toLowerCase();
-
-    return activeSheet.rows.filter((row) => {
-      if (statusFilterTagId && filterCol) {
-        if (row.cells[filterCol.id] !== statusFilterTagId) return false;
-      }
-      if (!q) return true;
-
-      for (const col of activeSheet.columns) {
-        const val = row.cells[col.id];
-        if (col.type === 'auto_id') {
-          const text = `${col.prefix ?? 'BUG-'}${String(row.autoNumber).padStart(3, '0')}`;
-          if (text.toLowerCase().includes(q)) return true;
-        } else if (typeof val === 'string') {
-          if (col.type === 'status') {
-            const label = col.options?.find((o) => o.id === val)?.label ?? '';
-            if (label.toLowerCase().includes(q)) return true;
-          } else if (val.toLowerCase().includes(q)) {
-            return true;
-          }
-        } else if (Array.isArray(val)) {
-          if (col.type === 'multi_select') {
-            const matched = (val as string[]).some((id) =>
-              (col.options?.find((o) => o.id === id)?.label ?? '').toLowerCase().includes(q)
-            );
-            if (matched) return true;
-          } else if (col.type === 'image') {
-            const matched = (val as ImageAttachment[]).some((img) =>
-              img.name.toLowerCase().includes(q)
-            );
-            if (matched) return true;
-          }
-        }
-      }
-      return false;
+    return applyFiltersAndSort({
+      rows: activeSheet.rows,
+      columns: activeSheet.columns,
+      searchQuery,
+      statusColId: activeStatusColId,
+      statusTagId: statusFilterTagId,
+      filterRules,
+      sort,
     });
-  }, [activeSheet, activeStatusColId, statusFilterTagId, searchQuery]);
+  }, [activeSheet, activeStatusColId, statusFilterTagId, searchQuery, filterRules, sort]);
 
   const lightboxImages: ImageAttachment[] = useMemo(() => {
     if (!lightbox || !activeSheet) return [];
@@ -1717,6 +2114,10 @@ export const App: React.FC = () => {
                 setActiveStatusColId(colId);
                 setStatusFilterTagId(tagId);
               }}
+              filterRules={filterRules}
+              sort={sort}
+              onChangeFilters={setFilterRules}
+              onChangeSort={setSort}
               onRenameSheet={handleRenameSheet}
               onAddColumn={() => setColumnModalState({ open: true, editing: null })}
               onAddRow={handleAddRow}
