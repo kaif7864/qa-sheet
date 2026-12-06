@@ -4,9 +4,11 @@ import {
   ArrowRight,
   Calendar,
   CheckSquare,
+  ClipboardCopy,
   Copy,
   Hash,
   Image as ImageIcon,
+  Info,
   Link2,
   Maximize2,
   MoreVertical,
@@ -44,6 +46,7 @@ interface DynamicTableProps {
   onResizeColumn: (columnId: string, width: number) => void;
   onAddRow: () => void;
   onDuplicateRow: (rowId: string) => void;
+  onCopyRow: (row: SheetRow) => void;
   onDeleteRow: (rowId: string) => void;
   onExpandRow: (rowId: string) => void;
   onUpdateCell: (rowId: string, columnId: string, value: CellValue) => void;
@@ -88,6 +91,7 @@ export const DynamicTable: React.FC<DynamicTableProps> = ({
   onResizeColumn,
   onAddRow,
   onDuplicateRow,
+  onCopyRow,
   onDeleteRow,
   onExpandRow,
   onUpdateCell,
@@ -95,18 +99,23 @@ export const DynamicTable: React.FC<DynamicTableProps> = ({
   onOpenLightbox,
 }) => {
   const [openMenuColId, setOpenMenuColId] = useState<string | null>(null);
+  const [infoRowId, setInfoRowId] = useState<string | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const infoRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!openMenuColId) return;
+    if (!openMenuColId && !infoRowId) return;
     const onOutside = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+      if (openMenuColId && menuRef.current && !menuRef.current.contains(e.target as Node)) {
         setOpenMenuColId(null);
+      }
+      if (infoRowId && infoRef.current && !infoRef.current.contains(e.target as Node)) {
+        setInfoRowId(null);
       }
     };
     document.addEventListener('mousedown', onOutside);
     return () => document.removeEventListener('mousedown', onOutside);
-  }, [openMenuColId]);
+  }, [openMenuColId, infoRowId]);
 
   const startResize = (e: React.MouseEvent, col: ColumnSchema) => {
     e.preventDefault();
@@ -136,7 +145,7 @@ export const DynamicTable: React.FC<DynamicTableProps> = ({
         <table className="w-max min-w-full border-collapse text-left">
           <thead className="sticky top-0 z-20 bg-slate-50 shadow-[0_1px_0_0_#e2e8f0] dark:bg-slate-900 dark:shadow-[0_1px_0_0_#1e293b]">
             <tr>
-              <th className="sticky left-0 z-30 w-20 border-r border-slate-200 bg-slate-50 px-2 py-2.5 text-center text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:border-slate-800 dark:bg-slate-900">
+              <th className="sticky left-0 z-30 w-32 min-w-[128px] border-r border-slate-200 bg-slate-50 px-2 py-2.5 text-center text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:border-slate-800 dark:bg-slate-900">
                 #
               </th>
 
@@ -265,11 +274,19 @@ export const DynamicTable: React.FC<DynamicTableProps> = ({
                 className="group/row transition-colors hover:bg-slate-50/70 dark:hover:bg-slate-900/70"
               >
                 <td className="sticky left-0 z-10 border-r border-slate-200 bg-white px-1.5 py-2 text-center align-top group-hover/row:bg-slate-50 dark:border-slate-800 dark:bg-slate-950 dark:group-hover/row:bg-slate-900">
-                  <div className="flex items-center justify-center gap-0.5">
-                    <span className="w-5 text-[11px] font-medium text-slate-400 group-hover/row:hidden">
+                  <div className="relative flex items-center justify-center gap-0.5">
+                    <span
+                      className={`w-5 text-[11px] font-medium text-slate-400 ${
+                        infoRowId === row.id ? 'hidden' : 'group-hover/row:hidden'
+                      }`}
+                    >
                       {rowIndex + 1}
                     </span>
-                    <div className="hidden items-center gap-0.5 group-hover/row:flex">
+                    <div
+                      className={`items-center gap-0.5 ${
+                        infoRowId === row.id ? 'flex' : 'hidden group-hover/row:flex'
+                      }`}
+                    >
                       <button
                         type="button"
                         onClick={() => onExpandRow(row.id)}
@@ -277,6 +294,14 @@ export const DynamicTable: React.FC<DynamicTableProps> = ({
                         title="Open row drawer"
                       >
                         <Maximize2 className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onCopyRow(row)}
+                        className="rounded p-1 text-slate-500 hover:bg-emerald-50 hover:text-emerald-600 dark:text-slate-400 dark:hover:bg-emerald-950 dark:hover:text-emerald-400"
+                        title="Copy bug for WhatsApp / Slack / Jira"
+                      >
+                        <ClipboardCopy className="h-3.5 w-3.5" />
                       </button>
                       <button
                         type="button"
@@ -288,6 +313,21 @@ export const DynamicTable: React.FC<DynamicTableProps> = ({
                       </button>
                       <button
                         type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setInfoRowId((prev) => (prev === row.id ? null : row.id));
+                        }}
+                        className={`rounded p-1 transition ${
+                          infoRowId === row.id
+                            ? 'bg-sky-100 text-sky-700 dark:bg-sky-950 dark:text-sky-300'
+                            : 'text-slate-500 hover:bg-sky-50 hover:text-sky-600 dark:text-slate-400 dark:hover:bg-sky-950 dark:hover:text-sky-400'
+                        }`}
+                        title="Row audit info (Reported / Updated by)"
+                      >
+                        <Info className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => onDeleteRow(row.id)}
                         className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950 dark:hover:text-rose-400"
                         title="Delete row"
@@ -295,6 +335,42 @@ export const DynamicTable: React.FC<DynamicTableProps> = ({
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
                     </div>
+
+                    {infoRowId === row.id && (
+                      <div
+                        ref={infoRef}
+                        onClick={(e) => e.stopPropagation()}
+                        className="absolute left-0 top-full z-40 mt-1.5 w-64 rounded-xl border border-slate-200 bg-white p-3 text-left text-xs shadow-xl dark:border-slate-700 dark:bg-slate-800"
+                      >
+                        <div className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                          Row Activity
+                        </div>
+                        <div className="space-y-2">
+                          <div>
+                            <div className="text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                              Reported by
+                            </div>
+                            <div className="truncate text-xs text-slate-900 dark:text-white">
+                              {row.createdBy || 'Team member'}
+                            </div>
+                            <div className="text-[10px] text-slate-400">
+                              {new Date(row.createdAt).toLocaleString()}
+                            </div>
+                          </div>
+                          <div className="border-t border-slate-100 pt-2 dark:border-slate-700">
+                            <div className="text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                              Last updated by
+                            </div>
+                            <div className="truncate text-xs text-slate-900 dark:text-white">
+                              {row.updatedBy || row.createdBy || 'Team member'}
+                            </div>
+                            <div className="text-[10px] text-slate-400">
+                              {new Date(row.updatedAt).toLocaleString()}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 </td>
 

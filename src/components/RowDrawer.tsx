@@ -1,5 +1,5 @@
 import React from 'react';
-import { Trash2, X } from 'lucide-react';
+import { ClipboardCopy, Info, Trash2, X } from 'lucide-react';
 import { CellValue, ColumnSchema, ImageAttachment, SheetRow, TagOption } from '../types/sheet';
 import { ImageCell } from './cells/ImageCell';
 import { StatusCell } from './cells/StatusCell';
@@ -9,6 +9,7 @@ interface RowDrawerProps {
   row: SheetRow;
   columns: ColumnSchema[];
   onClose: () => void;
+  onCopyRow: (row: SheetRow) => void;
   onUpdateCell: (rowId: string, columnId: string, value: CellValue) => void;
   onAddTagOption: (columnId: string, option: TagOption) => void;
   onOpenLightbox: (rowId: string, columnId: string, columnName: string, index: number) => void;
@@ -19,6 +20,7 @@ export const RowDrawer: React.FC<RowDrawerProps> = ({
   row,
   columns,
   onClose,
+  onCopyRow,
   onUpdateCell,
   onAddTagOption,
   onOpenLightbox,
@@ -43,6 +45,14 @@ export const RowDrawer: React.FC<RowDrawerProps> = ({
           <div className="flex items-center gap-1.5">
             <button
               type="button"
+              onClick={() => onCopyRow(row)}
+              className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium text-indigo-600 hover:bg-indigo-50 dark:text-indigo-400 dark:hover:bg-indigo-950"
+            >
+              <ClipboardCopy className="h-3.5 w-3.5" />
+              Copy Bug
+            </button>
+            <button
+              type="button"
               onClick={() => {
                 onDeleteRow(row.id);
                 onClose();
@@ -60,6 +70,23 @@ export const RowDrawer: React.FC<RowDrawerProps> = ({
               <X className="h-4 w-4" />
             </button>
           </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-slate-100 bg-slate-50/70 px-5 py-2 text-[11px] text-slate-500 dark:border-slate-800 dark:bg-slate-950/50 dark:text-slate-400">
+          <span className="inline-flex items-center gap-1">
+            <Info className="h-3 w-3 text-sky-500" />
+            Reported by:{' '}
+            <strong className="font-semibold text-slate-700 dark:text-slate-200">
+              {row.createdBy || 'Team member'}
+            </strong>
+          </span>
+          <span>
+            Last updated by:{' '}
+            <strong className="font-semibold text-slate-700 dark:text-slate-200">
+              {row.updatedBy || row.createdBy || 'Team member'}
+            </strong>{' '}
+            ({new Date(row.updatedAt).toLocaleString()})
+          </span>
         </div>
 
         <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">

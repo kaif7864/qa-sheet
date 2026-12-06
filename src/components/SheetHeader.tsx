@@ -10,10 +10,12 @@ import {
   Moon,
   PanelLeftOpen,
   Plus,
+  Redo2,
   Search,
   Settings,
   Share2,
   Sun,
+  Undo2,
   Upload,
   Users,
 } from 'lucide-react';
@@ -44,6 +46,12 @@ interface SheetHeaderProps {
   onToggleQuickTheme: () => void;
   onOpenSettings: () => void;
   isTemplateSaved: boolean;
+  canUndo: boolean;
+  canRedo: boolean;
+  undoCount: number;
+  redoCount: number;
+  onUndo: () => void;
+  onRedo: () => void;
   sidebarCollapsed: boolean;
   onToggleDesktopSidebar: () => void;
   onToggleMobileSidebar: () => void;
@@ -73,6 +81,12 @@ export const SheetHeader: React.FC<SheetHeaderProps> = ({
   onToggleQuickTheme,
   onOpenSettings,
   isTemplateSaved,
+  canUndo,
+  canRedo,
+  undoCount,
+  redoCount,
+  onUndo,
+  onRedo,
   sidebarCollapsed,
   onToggleDesktopSidebar,
   onToggleMobileSidebar,
@@ -159,6 +173,27 @@ export const SheetHeader: React.FC<SheetHeaderProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex items-center overflow-hidden rounded-lg border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-800">
+            <button
+              type="button"
+              onClick={onUndo}
+              disabled={!canUndo}
+              title={canUndo ? `Undo (${undoCount}/5) • Ctrl+Z` : 'Nothing to undo'}
+              className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-700"
+            >
+              <Undo2 className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={onRedo}
+              disabled={!canRedo}
+              title={canRedo ? `Redo (${redoCount}/5) • Ctrl+Y` : 'Nothing to redo'}
+              className="inline-flex items-center gap-1 border-l border-slate-200 px-2 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-700"
+            >
+              <Redo2 className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
           {wsConnected && showPresence && (
             <div
               className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11px] font-medium text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300"

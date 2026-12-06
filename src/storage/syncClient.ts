@@ -69,6 +69,8 @@ interface DbRowRecord {
   position: number;
   created_at: number | string;
   updated_at: number | string;
+  created_by?: string | null;
+  updated_by?: string | null;
 }
 
 function mapColumn(c: DbColumnRow): ColumnSchema {
@@ -89,6 +91,8 @@ function mapRow(r: DbRowRecord): SheetRow {
     cells: r.cells ?? {},
     createdAt: Number(r.created_at),
     updatedAt: Number(r.updated_at),
+    ...(r.created_by ? { createdBy: r.created_by } : {}),
+    ...(r.updated_by ? { updatedBy: r.updated_by } : {}),
   };
 }
 
@@ -303,6 +307,8 @@ export async function pushSheetToServer(sheet: Sheet): Promise<Sheet> {
         position: idx,
         created_at: r.createdAt,
         updated_at: r.updatedAt,
+        created_by: r.createdBy ?? null,
+        updated_by: r.updatedBy ?? null,
       }))
     );
     if (insRowsErr) throw insRowsErr;
@@ -399,7 +405,8 @@ export async function remoteDeleteColumn(sheetId: string, colId: string) {
 export async function remoteAddRow(
   sheetId: string,
   row: SheetRow,
-  insertAfterPosition?: number
+  insertAfterPosition?: number,
+  actor?: string
 ): Promise<SheetRow | null> {
   if (!supabase) return null;
   const { data, error } = await supabase.rpc('add_qa_row', {
@@ -408,6 +415,7 @@ export async function remoteAddRow(
     p_cells: row.cells ?? {},
     p_position: typeof insertAfterPosition === 'number' ? insertAfterPosition : null,
     p_created_at: row.createdAt || Date.now(),
+    p_actor: actor ?? row.createdBy ?? null,
   });
   if (error) throw error;
   if (!Array.isArray(data) || data.length === 0) return null;
@@ -418,7 +426,8 @@ export async function remoteUpdateCell(
   sheetId: string,
   rowId: string,
   columnId: string,
-  value: CellValue
+  value: CellValue,
+  actor?: string
 ) {
   if (!supabase) return;
   const { error } = await supabase.rpc('update_qa_cell', {
@@ -427,6 +436,7 @@ export async function remoteUpdateCell(
     p_column_id: columnId,
     p_value: value ?? null,
     p_updated_at: Date.now(),
+    p_actor: actor ?? null,
   });
   if (error) throw error;
 }

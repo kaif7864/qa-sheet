@@ -147,3 +147,38 @@ export function exportSheetAsHtmlReport(sheet: Sheet, rows: SheetRow[] = sheet.r
     `${sheet.name.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'qa-report'}.html`
   );
 }
+
+export function formatRowForClipboard(sheet: Sheet, row: SheetRow): string {
+  const idCol = sheet.columns.find((c) => c.type === 'auto_id');
+  const titleCol = sheet.columns.find((c) => c.type === 'text');
+  const idText = idCol ? formatCellText(idCol, row) : '';
+  const titleText = titleCol ? formatCellText(titleCol, row) : '';
+
+  const headerParts = [idText ? `[${idText}]` : '', titleText].filter(Boolean);
+  const lines: string[] = [];
+  if (headerParts.length > 0) {
+    lines.push(headerParts.join(' '));
+  } else {
+    lines.push(`${sheet.name} — Bug Report`);
+  }
+
+  for (const col of sheet.columns) {
+    if (col.id === idCol?.id || col.id === titleCol?.id) continue;
+    if (col.type === 'image') {
+      const imgs = Array.isArray(row.cells[col.id])
+        ? (row.cells[col.id] as ImageAttachment[])
+        : [];
+      if (imgs.length > 0) {
+        const urls = imgs.map((img) => img.remoteUrl || `[Local image: ${img.name}]`);
+        lines.push(`${col.name}: ${urls.join(' , ')}`);
+      }
+      continue;
+    }
+    const text = formatCellText(col, row).trim();
+    if (text) {
+      lines.push(`${col.name}: ${text}`);
+    }
+  }
+
+  return lines.join('\n');
+}

@@ -20,6 +20,7 @@ import {
   exportSheetAsCsv,
   exportSheetAsHtmlReport,
   exportSheetAsJson,
+  formatRowForClipboard,
 } from './utils/export';
 import {
   deleteCustomTemplate,
@@ -185,6 +186,29 @@ export const App: React.FC = () => {
   const wsControllerRef = useRef<ReturnType<typeof createSyncSocket> | null>(null);
   const pendingSheetCreatesRef = useRef<Map<string, Promise<void>>>(new Map());
   const pendingRowAddsRef = useRef<Map<string, Promise<void>>>(new Map());
+
+  // 5-step Undo/Redo history per sheet
+  const MAX_HISTORY_STEPS = 5;
+  type SheetSnapshot = Pick<Sheet, 'name' | 'columns' | 'rows' | 'nextAutoNumber'>;
+  const pastHistoryRef = useRef<Map<string, SheetSnapshot[]>>(new Map());
+  const futureHistoryRef = useRef<Map<string, SheetSnapshot[]>>(new Map());
+  const [historyTick, setHistoryTick] = useState(0);
+
+  const snapshotSheet = (s: Sheet): SheetSnapshot => ({
+    name: s.name,
+    columns: JSON.parse(JSON.stringify(s.columns)) as ColumnSchema[],
+    rows: JSON.parse(JSON.stringify(s.rows)) as SheetRow[],
+    nextAutoNumber: s.nextAutoNumber,
+  });
+
+  const pushUndoSnapshot = useCallback((sheet: Sheet | undefined | null) => {
+    if (!sheet) return;
+    const past = pastHistoryRef.current.get(sheet.id) ?? [];
+    const nextPast = [...past, snapshotSheet(sheet)].slice(-MAX_HISTORY_STEPS);
+    pastHistoryRef.current.set(sheet.id, nextPast);
+    futureHistoryRef.current.set(sheet.id, []);
+    setHistoryTick((t) => t + 1);
+  }, []);
 
   const markSheetSynced = useCallback((sheetId: string) => {
     const now = Date.now();
@@ -682,6 +706,116 @@ export const App: React.FC = () => {
     [sheets, activeSheetId]
   );
 
+  const getActorLabel = useCallback(() => {
+    const name = userNameRef.current.trim();
+    const email = membership?.email ?? '';
+    if (name && email && !name.includes(email)) {
+      return `${name} (${email})`;
+    }
+    return name || email || 'Tester';
+  }, [membership?.email]);
+
+  const applySnapshot = useCallback(
+    (sheetId: string, snap: SheetSnapshot) => {
+      let updatedSheet: Sheet | null = null;
+      setSheets((prev) =>
+        prev.map((s) => {
+          if (s.id !== sheetId) return s;
+          updatedSheet = {
+            ...s,
+            name: snap.name,
+            columns: snap.columns,
+            rows: renumberRowsSequentially(snap.rows),
+            nextAutoNumber: snap.nextAutoNumber,
+            updatedAt: Date.now(),
+          };
+          void saveSheetLocal(updatedSheet);
+          return updatedSheet;
+        })
+      );
+      if (updatedSheet && settingsRef.current.autoSaveCloud) {
+        const toSync = updatedSheet as Sheet;
+        void pushSheetToServer(toSync)
+          .then((synced) => {
+            void saveSheetLocal(synced);
+            setSheets((prev) => prev.map((s) => (s.id === synced.id ? synced : s)));
+          })
+          .catch((err) => {
+            showToast(err instanceof Error ? `Sync failed: ${err.message}` : 'Sync failed');
+          });
+      }
+    },
+    [showToast]
+  );
+
+  const handleUndo = useCallback(() => {
+    if (!activeSheet) return;
+    const past = pastHistoryRef.current.get(activeSheet.id) ?? [];
+    if (past.length === 0) return;
+    const prevSnap = past[past.length - 1];
+    pastHistoryRef.current.set(activeSheet.id, past.slice(0, -1));
+    const future = futureHistoryRef.current.get(activeSheet.id) ?? [];
+    futureHistoryRef.current.set(
+      activeSheet.id,
+      [...future, snapshotSheet(activeSheet)].slice(-MAX_HISTORY_STEPS)
+    );
+    setHistoryTick((t) => t + 1);
+    applySnapshot(activeSheet.id, prevSnap);
+    showToast('Undid last action');
+  }, [activeSheet, applySnapshot, showToast]);
+
+  const handleRedo = useCallback(() => {
+    if (!activeSheet) return;
+    const future = futureHistoryRef.current.get(activeSheet.id) ?? [];
+    if (future.length === 0) return;
+    const nextSnap = future[future.length - 1];
+    futureHistoryRef.current.set(activeSheet.id, future.slice(0, -1));
+    const past = pastHistoryRef.current.get(activeSheet.id) ?? [];
+    pastHistoryRef.current.set(
+      activeSheet.id,
+      [...past, snapshotSheet(activeSheet)].slice(-MAX_HISTORY_STEPS)
+    );
+    setHistoryTick((t) => t + 1);
+    applySnapshot(activeSheet.id, nextSnap);
+    showToast('Redid action');
+  }, [activeSheet, applySnapshot, showToast]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isEditingText =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.isContentEditable);
+      if (isEditingText) return;
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        if (e.key.toLowerCase() === 'z' && !e.shiftKey) {
+          e.preventDefault();
+          handleUndo();
+        } else if (
+          e.key.toLowerCase() === 'y' ||
+          (e.key.toLowerCase() === 'z' && e.shiftKey)
+        ) {
+          e.preventDefault();
+          handleRedo();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleUndo, handleRedo]);
+
+  const undoCount = useMemo(() => {
+    void historyTick;
+    return activeSheet ? (pastHistoryRef.current.get(activeSheet.id)?.length ?? 0) : 0;
+  }, [activeSheet, historyTick]);
+
+  const redoCount = useMemo(() => {
+    void historyTick;
+    return activeSheet ? (futureHistoryRef.current.get(activeSheet.id)?.length ?? 0) : 0;
+  }, [activeSheet, historyTick]);
+
   useEffect(() => {
     setSearchQuery('');
     setStatusFilterTagId(null);
@@ -768,6 +902,7 @@ export const App: React.FC = () => {
   };
 
   const handleSaveColumn = (column: ColumnSchema) => {
+    pushUndoSnapshot(activeSheet);
     const isEdit = Boolean(columnModalState.editing);
     const targetSheetId = activeSheetId;
     let position: number | undefined;
@@ -801,6 +936,7 @@ export const App: React.FC = () => {
   };
 
   const handleMoveColumn = (columnId: string, direction: 'left' | 'right') => {
+    pushUndoSnapshot(activeSheet);
     const targetSheetId = activeSheetId;
     let orderedIds: string[] | null = null;
     updateActiveSheet((sheet) => {
@@ -828,6 +964,7 @@ export const App: React.FC = () => {
   };
 
   const handleDuplicateColumn = (columnId: string) => {
+    pushUndoSnapshot(activeSheet);
     const targetSheetId = activeSheetId;
     let clonedCol: ColumnSchema | null = null;
     let orderedIds: string[] | null = null;
@@ -864,6 +1001,7 @@ export const App: React.FC = () => {
   };
 
   const handleDeleteColumn = (columnId: string) => {
+    pushUndoSnapshot(activeSheet);
     const targetSheetId = activeSheetId;
     updateActiveSheet((sheet) => {
       if (sheet.columns.length <= 1) return sheet;
@@ -921,8 +1059,10 @@ export const App: React.FC = () => {
   };
 
   const handleAddRow = async () => {
+    pushUndoSnapshot(activeSheet);
     const targetSheetId = activeSheetId;
     const now = Date.now();
+    const actor = getActorLabel();
     let createdRow: SheetRow | null = null;
 
     updateActiveSheet((sheet) => {
@@ -941,6 +1081,8 @@ export const App: React.FC = () => {
         cells,
         createdAt: now,
         updatedAt: now,
+        createdBy: actor,
+        updatedBy: actor,
       };
       return {
         ...sheet,
@@ -954,7 +1096,7 @@ export const App: React.FC = () => {
       const p = (async () => {
         try {
           await pendingSheetCreatesRef.current.get(targetSheetId);
-          const serverRow = await remoteAddRow(targetSheetId, snap);
+          const serverRow = await remoteAddRow(targetSheetId, snap, undefined, actor);
           if (serverRow && serverRow.autoNumber !== snap.autoNumber) {
             updateActiveSheet((sheet) => ({
               ...sheet,
@@ -975,7 +1117,9 @@ export const App: React.FC = () => {
   };
 
   const handleDuplicateRow = async (rowId: string) => {
+    pushUndoSnapshot(activeSheet);
     const targetSheetId = activeSheetId;
+    const actor = getActorLabel();
     let copyRow: SheetRow | null = null;
     let insertPos: number | undefined;
 
@@ -991,6 +1135,8 @@ export const App: React.FC = () => {
         cells: JSON.parse(JSON.stringify(orig.cells)),
         createdAt: now,
         updatedAt: now,
+        createdBy: actor,
+        updatedBy: actor,
       };
       insertPos = idx + 1;
       const inserted = [...sheet.rows];
@@ -1008,7 +1154,7 @@ export const App: React.FC = () => {
       const p = (async () => {
         try {
           await pendingSheetCreatesRef.current.get(targetSheetId);
-          await remoteAddRow(targetSheetId, snap, insertPos);
+          await remoteAddRow(targetSheetId, snap, insertPos, actor);
           markSheetSynced(targetSheetId);
         } catch (err) {
           showToast(err instanceof Error ? `Auto-save failed: ${err.message}` : 'Auto-save failed');
@@ -1022,6 +1168,7 @@ export const App: React.FC = () => {
   };
 
   const handleDeleteRow = (rowId: string) => {
+    pushUndoSnapshot(activeSheet);
     const targetSheetId = activeSheetId;
     updateActiveSheet((sheet) => {
       const nextRows = renumberRowsSequentially(
@@ -1047,9 +1194,30 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleCopyRow = async (row: SheetRow) => {
+    if (!activeSheet) return;
+    const text = formatRowForClipboard(activeSheet, row);
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast('Copied bug summary to clipboard!');
+    } catch {
+      showToast('Could not access clipboard');
+    }
+  };
+
   const handleUpdateCell = (rowId: string, columnId: string, value: CellValue) => {
     const targetSheetId = activeSheetId;
+    const actor = getActorLabel();
     const col = activeSheet?.columns.find((c) => c.id === columnId);
+
+    const isTextual =
+      col?.type === 'text' || col?.type === 'long_text' || col?.type === 'url';
+    const key = `${targetSheetId}:${rowId}:${columnId}`;
+
+    // Push undo snapshot once per typing burst (or immediately for discrete edits)
+    if (!isTextual || !cellDebounceTimers.current.has(key)) {
+      pushUndoSnapshot(activeSheet);
+    }
 
     // Apply immediately to local state + IndexedDB
     updateActiveSheet((sheet) => ({
@@ -1060,6 +1228,7 @@ export const App: React.FC = () => {
               ...r,
               cells: { ...r.cells, [columnId]: value },
               updatedAt: Date.now(),
+              updatedBy: actor,
             }
           : r
       ),
@@ -1070,7 +1239,7 @@ export const App: React.FC = () => {
     const syncCell = async (cellVal: CellValue) => {
       await pendingSheetCreatesRef.current.get(targetSheetId);
       await pendingRowAddsRef.current.get(rowId);
-      await remoteUpdateCell(targetSheetId, rowId, columnId, cellVal);
+      await remoteUpdateCell(targetSheetId, rowId, columnId, cellVal, actor);
       markSheetSynced(targetSheetId);
     };
 
@@ -1093,6 +1262,7 @@ export const App: React.FC = () => {
                       ...r,
                       cells: { ...r.cells, [columnId]: uploadedList },
                       updatedAt: Date.now(),
+                      updatedBy: actor,
                     }
                   : r
               ),
@@ -1114,11 +1284,7 @@ export const App: React.FC = () => {
     }
 
     // Debounce high-frequency text inputs; flush discrete fields immediately
-    const isTextual =
-      col?.type === 'text' || col?.type === 'long_text' || col?.type === 'url';
-
     if (isTextual) {
-      const key = `${targetSheetId}:${rowId}:${columnId}`;
       const existing = cellDebounceTimers.current.get(key);
       if (existing) window.clearTimeout(existing);
       const timer = window.setTimeout(() => {
@@ -1135,7 +1301,26 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleSaveAnnotatedImage = async (imageId: string, dataUrl: string) => {
+    if (!lightbox) return;
+    const nextImages = lightboxImages.map((img) =>
+      img.id === imageId
+        ? {
+            ...img,
+            dataUrl,
+            remoteUrl: undefined,
+            mimeType: 'image/png',
+            size: Math.round((dataUrl.length * 3) / 4),
+            createdAt: Date.now(),
+          }
+        : img
+    );
+    handleUpdateCell(lightbox.rowId, lightbox.columnId, nextImages);
+    showToast('Annotated screenshot saved!');
+  };
+
   const handleAddTagOption = (columnId: string, option: TagOption) => {
+    pushUndoSnapshot(activeSheet);
     const targetSheetId = activeSheetId;
     let updatedCol: ColumnSchema | null = null;
     let colPos = 0;
@@ -1548,6 +1733,12 @@ export const App: React.FC = () => {
               onToggleQuickTheme={handleToggleQuickTheme}
               onOpenSettings={() => setSettingsOpen(true)}
               isTemplateSaved={Boolean(matchingSavedTemplate)}
+              canUndo={undoCount > 0}
+              canRedo={redoCount > 0}
+              undoCount={undoCount}
+              redoCount={redoCount}
+              onUndo={handleUndo}
+              onRedo={handleRedo}
               sidebarCollapsed={sidebarCollapsed}
               onToggleDesktopSidebar={handleToggleSidebar}
               onToggleMobileSidebar={() => setMobileSidebarOpen(true)}
@@ -1566,6 +1757,7 @@ export const App: React.FC = () => {
               onResizeColumn={handleResizeColumn}
               onAddRow={handleAddRow}
               onDuplicateRow={handleDuplicateRow}
+              onCopyRow={handleCopyRow}
               onDeleteRow={handleDeleteRow}
               onExpandRow={(rowId) => setDrawerRowId(rowId)}
               onUpdateCell={handleUpdateCell}
@@ -1596,6 +1788,7 @@ export const App: React.FC = () => {
             const next = lightboxImages.filter((i) => i.id !== imgId);
             handleUpdateCell(lightbox.rowId, lightbox.columnId, next);
           }}
+          onSaveAnnotatedImage={handleSaveAnnotatedImage}
           onClose={() => setLightbox(null)}
         />
       )}
@@ -1605,6 +1798,7 @@ export const App: React.FC = () => {
           row={drawerRow}
           columns={activeSheet.columns}
           onClose={() => setDrawerRowId(null)}
+          onCopyRow={handleCopyRow}
           onUpdateCell={handleUpdateCell}
           onAddTagOption={handleAddTagOption}
           onOpenLightbox={(rowId, columnId, columnName, index) =>

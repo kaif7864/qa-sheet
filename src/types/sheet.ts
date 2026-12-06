@@ -52,6 +52,8 @@ export interface SheetRow {
   cells: Record<string, CellValue>;
   createdAt: number;
   updatedAt: number;
+  createdBy?: string;
+  updatedBy?: string;
 }
 
 export interface Sheet {
