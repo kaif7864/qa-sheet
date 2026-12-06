@@ -1,11 +1,24 @@
 import React, { useEffect, useState } from 'react';
-import { Monitor, Moon, Plus, RotateCcw, Settings, Sun, Trash2, Users, X } from 'lucide-react';
+import {
+  Loader2,
+  Lock,
+  Monitor,
+  Moon,
+  Plus,
+  RotateCcw,
+  Settings,
+  Sun,
+  Trash2,
+  Users,
+  X,
+} from 'lucide-react';
 import { AppSettings, DEFAULT_SETTINGS, TableDensity, ThemeMode } from '../types/settings';
 import {
   TeamMember,
   fetchTeamMembers,
   removeTeamMember,
   upsertTeamMember,
+  verifyCurrentUserPassword,
 } from '../storage/authClient';
 
 interface SettingsModalProps {
@@ -62,6 +75,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [newEmail, setNewEmail] = useState('');
   const [newRole, setNewRole] = useState<'tester' | 'admin'>('tester');
   const [memberErr, setMemberErr] = useState<string | null>(null);
+  const [pendingRemoveMember, setPendingRemoveMember] = useState<TeamMember | null>(null);
+  const [removePassword, setRemovePassword] = useState('');
+  const [removingMember, setRemovingMember] = useState(false);
+  const [removeErr, setRemoveErr] = useState<string | null>(null);
 
   useEffect(() => {
     if (!isAdmin) return;
@@ -85,13 +102,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
-  const handleRemoveMember = async (email: string) => {
-    if (email.toLowerCase() === currentEmail.toLowerCase()) return;
+  const handleConfirmRemoveMember = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pendingRemoveMember) return;
+    if (pendingRemoveMember.email.toLowerCase() === currentEmail.toLowerCase()) return;
+    setRemoveErr(null);
+    if (!removePassword) {
+      setRemoveErr('Please enter your admin password.');
+      return;
+    }
+    setRemovingMember(true);
     try {
-      await removeTeamMember(email);
+      await verifyCurrentUserPassword(currentEmail, removePassword);
+      await removeTeamMember(pendingRemoveMember.email);
       setMembers(await fetchTeamMembers());
+      setPendingRemoveMember(null);
+      setRemovePassword('');
     } catch (err) {
-      setMemberErr(err instanceof Error ? err.message : 'Failed to remove member');
+      setRemoveErr(err instanceof Error ? err.message : 'Failed to remove member');
+    } finally {
+      setRemovingMember(false);
     }
   };
   const update = <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => {
@@ -292,9 +322,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     {m.email.toLowerCase() !== currentEmail.toLowerCase() && (
                       <button
                         type="button"
-                        onClick={() => handleRemoveMember(m.email)}
+                        onClick={() => {
+                          setPendingRemoveMember(m);
+                          setRemovePassword('');
+                          setRemoveErr(null);
+                        }}
                         className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950"
-                        title="Revoke access"
+                        title={`Delete ${m.role} access (Password required)`}
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
@@ -302,6 +336,58 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 ))}
               </div>
+
+              {pendingRemoveMember && (
+                <form
+                  onSubmit={handleConfirmRemoveMember}
+                  className="space-y-2.5 rounded-xl border border-rose-200 bg-rose-50/70 p-3 dark:border-rose-900 dark:bg-rose-950/40"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-rose-800 dark:text-rose-300">
+                      <Lock className="h-3.5 w-3.5" />
+                      <span>
+                        Confirm removing {pendingRemoveMember.role}:{' '}
+                        {pendingRemoveMember.email}
+                      </span>
+                    </div>
+                  </div>
+                  <input
+                    type="password"
+                    autoFocus
+                    value={removePassword}
+                    onChange={(e) => setRemovePassword(e.target.value)}
+                    placeholder="Enter your admin password..."
+                    className="w-full rounded-lg border border-rose-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-rose-500 dark:border-rose-800 dark:bg-slate-900 dark:text-slate-100"
+                  />
+                  {removeErr && (
+                    <div className="text-xs font-medium text-rose-700 dark:text-rose-300">
+                      {removeErr}
+                    </div>
+                  )}
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      disabled={removingMember}
+                      onClick={() => {
+                        setPendingRemoveMember(null);
+                        setRemovePassword('');
+                        setRemoveErr(null);
+                      }}
+                      className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={removingMember}
+                      className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-3 py-1 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-60"
+                    >
+                      {removingMember && <Loader2 className="h-3 w-3 animate-spin" />}
+                      Confirm Delete
+                    </button>
+                  </div>
+                </form>
+              )}
 
               <form onSubmit={handleAddMember} className="flex items-center gap-2">
                 <input
