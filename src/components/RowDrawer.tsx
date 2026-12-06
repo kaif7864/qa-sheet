@@ -35,21 +35,24 @@ export const RowDrawer: React.FC<RowDrawerProps> = ({
         className="flex h-full w-full max-w-lg flex-col border-l border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4 dark:border-slate-800">
-          <div>
-            <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">Row Details</h3>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
+        <div className="flex items-center justify-between gap-2 border-b border-slate-200 px-4 py-3 sm:px-5 sm:py-4 dark:border-slate-800">
+          <div className="min-w-0">
+            <h3 className="truncate text-sm font-semibold text-slate-900 sm:text-base dark:text-slate-100">
+              Row Details
+            </h3>
+            <p className="truncate text-[11px] text-slate-500 sm:text-xs dark:text-slate-400">
               Created {new Date(row.createdAt).toLocaleString()}
             </p>
           </div>
-          <div className="flex items-center gap-1.5">
+          <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
             <button
               type="button"
               onClick={() => onCopyRow(row)}
-              className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium text-indigo-600 hover:bg-indigo-50 dark:text-indigo-400 dark:hover:bg-indigo-950"
+              className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium text-indigo-600 hover:bg-indigo-50 sm:px-2.5 dark:text-indigo-400 dark:hover:bg-indigo-950"
+              title="Copy bug summary"
             >
               <ClipboardCopy className="h-3.5 w-3.5" />
-              Copy Bug
+              <span className="hidden sm:inline">Copy Bug</span>
             </button>
             <button
               type="button"
@@ -57,22 +60,24 @@ export const RowDrawer: React.FC<RowDrawerProps> = ({
                 onDeleteRow(row.id);
                 onClose();
               }}
-              className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-950"
+              className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50 sm:px-2.5 dark:text-rose-400 dark:hover:bg-rose-950"
+              title="Delete row"
             >
               <Trash2 className="h-3.5 w-3.5" />
-              Delete Row
+              <span className="hidden sm:inline">Delete Row</span>
             </button>
             <button
               type="button"
               onClick={onClose}
               className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+              title="Close details"
             >
               <X className="h-4 w-4" />
             </button>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-slate-100 bg-slate-50/70 px-5 py-2 text-[11px] text-slate-500 dark:border-slate-800 dark:bg-slate-950/50 dark:text-slate-400">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-slate-100 bg-slate-50/70 px-4 py-2 text-[11px] text-slate-500 sm:px-5 dark:border-slate-800 dark:bg-slate-950/50 dark:text-slate-400">
           <span className="inline-flex items-center gap-1">
             <Info className="h-3 w-3 text-sky-500" />
             Reported by:{' '}
@@ -89,7 +94,7 @@ export const RowDrawer: React.FC<RowDrawerProps> = ({
           </span>
         </div>
 
-        <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
+        <div className="flex-1 space-y-3 overflow-y-auto px-4 py-3.5 sm:space-y-4 sm:px-5 sm:py-4">
           {columns.map((col) => {
             const val = row.cells[col.id] ?? null;
             return (

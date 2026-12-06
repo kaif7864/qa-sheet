@@ -89,7 +89,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   };
 
   const content = (
-    <aside className="flex h-full w-68 flex-col border-r border-slate-200 bg-slate-900 text-slate-100">
+    <aside className="flex h-full w-[82vw] max-w-72 flex-col border-r border-slate-200 bg-slate-900 text-slate-100 lg:w-64 xl:w-68">
       <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3.5">
         <div className="flex items-center gap-2">
           <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-indigo-500 font-bold text-white shadow-sm">
@@ -149,7 +149,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 }}
                 className={`group flex cursor-pointer items-center justify-between rounded-lg px-2.5 py-2 text-xs transition ${
                   active
-                    ? 'bg-slate-800 font-semibold text-white'
+                    ? 'border-l-2 border-indigo-400 bg-slate-800/95 font-semibold text-white shadow-2xs'
                     : 'text-slate-300 hover:bg-slate-800/60 hover:text-white'
                 }`}
               >

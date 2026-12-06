@@ -2057,7 +2057,7 @@ export const App: React.FC = () => {
   }
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-slate-100 dark:bg-slate-950">
+    <div className="flex h-dvh w-full overflow-hidden bg-slate-100 dark:bg-slate-950">
       <Sidebar
         sheets={sheets}
         activeSheetId={activeSheet?.id ?? ''}
@@ -2222,7 +2222,7 @@ export const App: React.FC = () => {
       )}
 
       {toast && (
-        <div className="fixed bottom-4 right-4 z-50 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white shadow-lg">
+        <div className="fixed inset-x-4 bottom-14 z-50 rounded-xl bg-slate-900 px-4 py-2.5 text-center text-xs font-medium text-white shadow-xl sm:inset-x-auto sm:bottom-4 sm:right-4 sm:rounded-lg sm:py-2 sm:text-left dark:border dark:border-slate-700">
           {toast}
         </div>
       )}

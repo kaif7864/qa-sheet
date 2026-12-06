@@ -115,7 +115,7 @@ export const FilterSortControls: React.FC<FilterSortControlsProps> = ({
         </button>
 
         {filterOpen && (
-          <div className="absolute right-0 top-full z-40 mt-1.5 w-[min(92vw,440px)] rounded-xl border border-slate-200 bg-white p-3 shadow-2xl dark:border-slate-700 dark:bg-slate-900">
+          <div className="fixed inset-x-3 top-36 z-50 rounded-xl border border-slate-200 bg-white p-3.5 shadow-2xl sm:absolute sm:inset-x-auto sm:right-0 sm:top-full sm:mt-1.5 sm:w-[440px] dark:border-slate-700 dark:bg-slate-900">
             <div className="mb-2.5 flex items-center justify-between">
               <span className="text-xs font-semibold text-slate-800 dark:text-slate-100">
                 Multi-Column Filters (AND)
@@ -259,7 +259,7 @@ export const FilterSortControls: React.FC<FilterSortControlsProps> = ({
         </button>
 
         {sortOpen && (
-          <div className="absolute right-0 top-full z-40 mt-1.5 w-72 rounded-xl border border-slate-200 bg-white p-3 shadow-2xl dark:border-slate-700 dark:bg-slate-900">
+          <div className="fixed inset-x-3 top-36 z-50 rounded-xl border border-slate-200 bg-white p-3.5 shadow-2xl sm:absolute sm:inset-x-auto sm:right-0 sm:top-full sm:mt-1.5 sm:w-72 dark:border-slate-700 dark:bg-slate-900">
             <div className="mb-2 flex items-center justify-between">
               <span className="text-xs font-semibold text-slate-800 dark:text-slate-100">
                 Sort Rows
